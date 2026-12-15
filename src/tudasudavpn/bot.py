@@ -42,6 +42,9 @@ from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict, metrics_text
 from tudasudavpn.notices import LABELS, MAX_OFFSET_HOURS, NoticeConflict, Notices, validate_notice
+from tudasudavpn.operations import KINDS as REVIEW_KINDS
+from tudasudavpn.operations import REASONS as REVIEW_REASONS
+from tudasudavpn.operations import Operations
 from tudasudavpn.payments import pending_fulfillment
 from tudasudavpn.promotions import PromoTerms, Promotions, normalize_code
 from tudasudavpn.referrals import ReferralConflict, Referrals, parse_referral
@@ -71,6 +74,7 @@ USER_BUTTONS = (
 )
 ADMIN_MENU = keyboard(
     ("Сводка", "admin:overview"),
+    ("⚠️ На проверке", "admin:reviews:0"),
     ("Управление тарифами", "admin:catalog:0"),
     ("👥 Пользователи", "admin:users:0"),
     ("VPN-серверы", "admin:nodes:0"),
@@ -1149,6 +1153,28 @@ def build_router(
             await message.answer("Фото не принято. Откройте редактор заново.",
                                  reply_markup=keyboard(("Редактор бота", "admin:content")))
 
+    async def show_reviews(message: Message, page: int) -> None:
+        rows = await Operations(store.engine).reviews(page * PAGE_SIZE, PAGE_SIZE + 1)
+        lines = ["На ручной проверке", "Записи не удаляются и не повторяются из этого раздела."]
+        buttons = []
+        for row in rows[:PAGE_SIZE]:
+            reason = REVIEW_REASONS.get(row["reason"], "Требуется ручная сверка")
+            created = row["created_at"].astimezone(timezone.utc)
+            lines.append(
+                f"\n{REVIEW_KINDS[row['kind']]} · {created:%d.%m %H:%M} UTC\n"
+                f"Клиент: {row['user_id']}\n"
+                f"ID: {row['reference']}\n{reason}"
+            )
+            buttons.append((f"Клиент {row['user_id']}", f"admin:user:{row['user_id']}"))
+        if not rows:
+            lines.append("\nНа этой странице нет записей.")
+        if page:
+            buttons.append(("Назад", f"admin:reviews:{page - 1}"))
+        if len(rows) > PAGE_SIZE:
+            buttons.append(("Далее", f"admin:reviews:{page + 1}"))
+        buttons.extend([("Обновить", f"admin:reviews:{page}"), ADMIN_HOME])
+        await message.answer("\n".join(lines), reply_markup=keyboard(*buttons), parse_mode=None)
+
     async def show_customers(message: Message, page: int) -> None:
         rows = await customer_admin().list_users(page * PAGE_SIZE, PAGE_SIZE + 1)
         buttons = [
@@ -1454,7 +1480,8 @@ def build_router(
         r"admin:d(?:save|cancel):[0-9a-f]{32}|admin:bnew:(?:all|active|inactive)|"
         r"sub_link|sub_link_(?:rotate|confirm):[0-9]{1,19}|"
         r"key_(?:reissue|confirm):[0-9]{1,19}|"
-        r"admin|admin:overview|admin:promos|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
+        r"admin|admin:overview|admin:reviews:[0-9]{1,9}|"
+        r"admin:promos|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
         r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired|support_reply))?|"
         r"admin:finance(?:csv)?:(?:day|week|month)|"
         r"admin:content(?::[a-z_]{1,24})?|"
@@ -1794,6 +1821,8 @@ def build_router(
                 f"Активные подписки: {overview.active_subscriptions}",
                 reply_markup=keyboard(ADMIN_HOME),
             )
+        elif action.startswith("admin:reviews:"):
+            await show_reviews(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith(("catalog:", "admin:catalog:")):
             await show_plans(message, int(action.rsplit(":", 1)[1]), admin=admin_action)
         elif action.startswith("admin:nodes:"):

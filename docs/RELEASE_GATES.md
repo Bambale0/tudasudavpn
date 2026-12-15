@@ -61,3 +61,9 @@ and production credential/configuration review remain gates. The current
 adapter deliberately accepts only test payments. A live adapter is a separate
 reviewed change, not an environment-variable shortcut. In-Telegram digital
 sales must follow the Telegram Stars requirement. No live sales before approval.
+
+Operators can inspect **На проверке** in the private admin menu: unresolved
+payment/refund, grant, trial and key reissue records, with correlation IDs and
+customer navigation. The queue is read-only and intentionally does not retry,
+refund, dismiss or modify financial state. Reconciliation remains an explicit
+operator procedure; no raw provider response, checkout URL or key is shown.
