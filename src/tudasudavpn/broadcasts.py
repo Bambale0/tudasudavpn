@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tudasudavpn.bot_store import active_subscription, metadata, subscriptions, users
 
@@ -81,30 +81,35 @@ class Broadcasts:
                     recipients.c.user_id == user_id, recipients.c.status == "pending",
                 ).values(status="skipped"))
 
-    async def draft(self, actor: int, message_id: int, segment: str, body: str) -> UUID:
+    async def draft(
+        self, actor: int, message_id: int, segment: str, body: str, *,
+        db: AsyncConnection | None = None,
+    ) -> UUID:
         body = body.strip()
         if segment not in SEGMENTS or not body or len(body.encode("utf-16-le")) > 6800:
             raise ValueError("Invalid broadcast")
         request_key = f"{actor}:{message_id}"
-        async with self.engine.begin() as db:
-            result = await db.execute(insert(campaigns).values(
-                id=uuid4(), request_key=request_key, actor_id=actor, segment=segment, body=body,
-            ).on_conflict_do_nothing(index_elements=[campaigns.c.request_key])
-                .returning(campaigns.c.id))
-            campaign_id = result.scalar_one_or_none()
-            if campaign_id is not None:
-                selected = audience(segment).subquery()
-                await db.execute(recipients.insert().from_select(
-                    ["campaign_id", "user_id"],
-                    sa.select(sa.literal(campaign_id, type_=sa.Uuid()), selected.c.id),
-                ))
-                return campaign_id
-            row = (await db.execute(sa.select(campaigns).where(
-                campaigns.c.request_key == request_key,
-            ))).mappings().one()
-            if row["segment"] != segment or row["body"] != body:
-                raise BroadcastConflict
-            return row["id"]
+        if db is None:
+            async with self.engine.begin() as connection:
+                return await self.draft(actor, message_id, segment, body, db=connection)
+        result = await db.execute(insert(campaigns).values(
+            id=uuid4(), request_key=request_key, actor_id=actor, segment=segment, body=body,
+        ).on_conflict_do_nothing(index_elements=[campaigns.c.request_key])
+            .returning(campaigns.c.id))
+        campaign_id = result.scalar_one_or_none()
+        if campaign_id is not None:
+            selected = audience(segment).subquery()
+            await db.execute(recipients.insert().from_select(
+                ["campaign_id", "user_id"],
+                sa.select(sa.literal(campaign_id, type_=sa.Uuid()), selected.c.id),
+            ))
+            return campaign_id
+        row = (await db.execute(sa.select(campaigns).where(
+            campaigns.c.request_key == request_key,
+        ))).mappings().one()
+        if row["segment"] != segment or row["body"] != body:
+            raise BroadcastConflict
+        return row["id"]
 
     async def card(self, actor: int, campaign_id: UUID):
         async with self.engine.begin() as db:
