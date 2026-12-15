@@ -47,3 +47,11 @@ Support agents can reply to an open ticket from its card, with confirmation,
 credential-pattern rejection and revision checks. All three use the existing
 services and atomically consume drafts. Customer ticket commands remain intact.
 No Telegram delivery notification for support replies is introduced here.
+
+Customers now open and reply to their own tickets with a preview and submit
+button. Their draft kinds and callback routes are separate from privileged
+writes; support ownership is checked again inside the save transaction.
+Legacy commands remain available. No push notification is added here.
+The finance panel also accepts dated RUB expenses through date, amount and
+description prompts, with a final preview and atomic idempotent recording.
+Customer drafts and expenses reuse the same expiring draft store.

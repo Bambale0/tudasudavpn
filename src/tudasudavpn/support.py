@@ -86,35 +86,40 @@ class Support:
             messages.c.actor_id == actor, messages.c.source_message_id == source_message,
         ))).mappings().one_or_none()
 
-    async def open(self, user_id: int, source_message: int, title: str, body: str) -> int:
+    async def open(
+        self, user_id: int, source_message: int, title: str, body: str, *,
+        db: AsyncConnection | None = None,
+    ) -> int:
         title = ticket_text(title, length=100, multiline=False)
         body = ticket_text(body, length=1000)
-        async with self.engine.begin() as db:
-            locked = await db.scalar(sa.select(users.c.id).where(
-                users.c.id == user_id,
-            ).with_for_update())
-            if locked is None:
-                raise TicketConflict
-            prior = await self._prior(db, user_id, source_message)
-            if prior is not None:
-                saved_title = await db.scalar(sa.select(tickets.c.title).where(
-                    tickets.c.id == prior["ticket_id"],
-                ))
-                if prior["kind"] != "initial" or prior["body"] != body or saved_title != title:
-                    raise TicketConflict
-                return prior["ticket_id"]
-            if await db.scalar(sa.select(sa.exists(sa.select(1).where(
-                tickets.c.user_id == user_id, tickets.c.closed_at.is_(None),
-            )))):
-                raise TicketConflict
-            ticket_id = (await db.execute(tickets.insert().values(
-                user_id=user_id, title=title,
-            ).returning(tickets.c.id))).scalar_one()
-            await db.execute(messages.insert().values(
-                ticket_id=ticket_id, actor_id=user_id, source_message_id=source_message,
-                kind="initial", body=body,
+        if db is None:
+            async with self.engine.begin() as connection:
+                return await self.open(user_id, source_message, title, body, db=connection)
+        locked = await db.scalar(sa.select(users.c.id).where(
+            users.c.id == user_id,
+        ).with_for_update())
+        if locked is None:
+            raise TicketConflict
+        prior = await self._prior(db, user_id, source_message)
+        if prior is not None:
+            saved_title = await db.scalar(sa.select(tickets.c.title).where(
+                tickets.c.id == prior["ticket_id"],
             ))
-            return ticket_id
+            if prior["kind"] != "initial" or prior["body"] != body or saved_title != title:
+                raise TicketConflict
+            return prior["ticket_id"]
+        if await db.scalar(sa.select(sa.exists(sa.select(1).where(
+            tickets.c.user_id == user_id, tickets.c.closed_at.is_(None),
+        )))):
+            raise TicketConflict
+        ticket_id = (await db.execute(tickets.insert().values(
+            user_id=user_id, title=title,
+        ).returning(tickets.c.id))).scalar_one()
+        await db.execute(messages.insert().values(
+            ticket_id=ticket_id, actor_id=user_id, source_message_id=source_message,
+            kind="initial", body=body,
+        ))
+        return ticket_id
 
     async def reply(
         self, actor: int, source_message: int, ticket_id: int, revision: int, body: str,

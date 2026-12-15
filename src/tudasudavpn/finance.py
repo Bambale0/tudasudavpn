@@ -7,7 +7,7 @@ from io import StringIO
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tudasudavpn.bot_store import metadata, users
 from tudasudavpn.payments import orders, refund_observations, rub_text
@@ -86,25 +86,30 @@ class Finance:
 
     async def record_expense(
         self, actor: int, message_id: int, incurred_on: date, amount: int, description: str,
+        *, db: AsyncConnection | None = None,
     ) -> int:
         description = description.strip()
         if (not 0 < amount < 2**63 or not 1 <= len(description) <= 160
                 or not description.isprintable()
                 or incurred_on > datetime.now(timezone.utc).date()):
             raise ValueError("Invalid operating expense")
-        async with self.engine.begin() as db:
-            await db.execute(insert(expenses).values(
-                actor_id=actor, message_id=message_id, incurred_on=incurred_on,
-                amount_kopecks=amount, description=description,
-            ).on_conflict_do_nothing(constraint="uq_expense_request"))
-            row = (await db.execute(sa.select(expenses).where(
-                expenses.c.actor_id == actor, expenses.c.message_id == message_id,
-            ))).mappings().one()
-            if (row["incurred_on"], row["amount_kopecks"], row["description"]) != (
-                incurred_on, amount, description,
-            ):
-                raise ValueError("Expense request already used")
-            return row["id"]
+        if db is None:
+            async with self.engine.begin() as connection:
+                return await self.record_expense(
+                    actor, message_id, incurred_on, amount, description, db=connection,
+                )
+        await db.execute(insert(expenses).values(
+            actor_id=actor, message_id=message_id, incurred_on=incurred_on,
+            amount_kopecks=amount, description=description,
+        ).on_conflict_do_nothing(constraint="uq_expense_request"))
+        row = (await db.execute(sa.select(expenses).where(
+            expenses.c.actor_id == actor, expenses.c.message_id == message_id,
+        ))).mappings().one()
+        if (row["incurred_on"], row["amount_kopecks"], row["description"]) != (
+            incurred_on, amount, description,
+        ):
+            raise ValueError("Expense request already used")
+        return row["id"]
 
     async def report(self, period: str, now: datetime | None = None) -> FinanceReport:
         end = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
