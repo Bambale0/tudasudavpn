@@ -18,6 +18,7 @@ from tudasudavpn.bot_store import (
     BotStore,
     PlanConflict,
     PlanTerms,
+    key_reissues,
     metadata,
     plan_events,
     plans,
@@ -35,10 +36,11 @@ from tudasudavpn.finance import expenses
 from tudasudavpn.fulfillment import metadata as assignment_metadata
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
 from tudasudavpn.notices import rules
+from tudasudavpn.payments import orders, outbox
 from tudasudavpn.promotions import promotions
 from tudasudavpn.referrals import referral_rule
 from tudasudavpn.support import Support, messages, tickets
-from tudasudavpn.trials import trial_rule
+from tudasudavpn.trials import trial_rule, trials
 
 USER = 123456789012
 ADMIN = USER + 1
@@ -123,6 +125,7 @@ def test_admin_checks_every_entry_point():
             assert (await client.send("/admin"))[0].text == "Доступ запрещён."
             assert await client.send("/admin", user=ADMIN, chat_type="group", chat_id=-1) == []
             for action in ("vpn:admin", "vpn:admin:overview", "vpn:admin:catalog:0",
+                           "vpn:admin:reviews:0",
                            "vpn:admin:notices", "vpn:admin:notices:reminder", "vpn:admin:trial"):
                 for context in (
                     {},
@@ -1108,5 +1111,93 @@ def test_customer_ticket_wizard_and_expense(database_url):
                     await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
             finally:
                 await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_operator_review_queue_is_private_read_only_and_paginated(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"operator_review_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        store = BotStore(isolated)
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(control_metadata.create_all)
+                await db.run_sync(metadata.create_all)
+                await db.run_sync(assignment_metadata.create_all)
+            await store.register(USER)
+            await store.register(SECOND_USER)
+            plan = await store.create_plan(ADMIN, 91, PlanTerms("Example", 30, 100))
+            order_id, other_id, grant_id = uuid4(), uuid4(), uuid4()
+            async with isolated.begin() as db:
+                await db.execute(orders.insert(), [
+                    {"id": order_id, "user_id": USER, "plan_id": plan.id,
+                     "plan_revision": 1, "plan_name": "Example", "duration_days": 30,
+                     "amount_kopecks": 1000, "return_url": "https://private.invalid",
+                     "status": "review"},
+                    {"id": other_id, "user_id": SECOND_USER, "plan_id": plan.id,
+                     "plan_revision": 1, "plan_name": "Example", "duration_days": 30,
+                     "amount_kopecks": 1000, "return_url": "https://private.invalid",
+                     "status": "paid"},
+                ])
+                await db.execute(outbox.insert().values(
+                    order_id=other_id, review_reason="customer_access_epoch_changed",
+                ))
+                await db.execute(grants.insert().values(
+                    id=grant_id, request_key=grant_id.hex, actor_id=ADMIN,
+                    user_id=USER, access_revision=1, plan_id=plan.id, plan_revision=1,
+                    plan_name="Example", duration_days=30, confirmed_at=sa.func.now(),
+                    review_reason="customer_access_changed",
+                ))
+                await db.execute(trials.insert().values(
+                    user_id=USER, plan_id=plan.id, plan_name="Example", duration_days=1,
+                    access_revision=1, review_reason="trial_customer_access_changed",
+                ))
+                await db.execute(key_reissues.insert().values(
+                    user_id=SECOND_USER, key_id=uuid4(), node_id=uuid4(),
+                    node_revision=1, access_revision=1,
+                    review_reason="target_credential_changed",
+                ))
+                await db.execute(orders.insert(), [
+                    {"id": uuid4(), "user_id": USER, "plan_id": plan.id,
+                     "plan_revision": 1, "plan_name": "Example", "duration_days": 30,
+                     "amount_kopecks": 1000, "return_url": "https://private.invalid",
+                     "status": "review"} for _ in range(5)
+                ])
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store)
+                _, first = await client.send("vpn:admin:reviews:0", user=ADMIN)
+                _, second = await client.send("vpn:admin:reviews:1", user=ADMIN)
+                joined = first.text + second.text
+                assert str(order_id) in joined and str(other_id) in joined
+                assert str(grant_id) in joined
+                assert "Пробный доступ" in joined and "Перевыпуск ключа" in joined
+                assert "Заказ создан до отзыва доступа" in joined
+                assert "private.invalid" not in joined
+                assert joined.count("ID:") == 10
+                callbacks = [b.callback_data for row in first.reply_markup.inline_keyboard
+                             for b in row]
+                assert "vpn:admin:reviews:1" in callbacks
+                assert all(len(value.encode()) <= 64 for value in callbacks)
+                denied, = await client.send("vpn:admin:reviews:0", user=SECOND_USER)
+                assert denied.show_alert
+                await client.send("vpn:admin:reviews:0", user=ADMIN)
+                async with isolated.connect() as db:
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(orders)) == 7
+                    status = await db.scalar(sa.select(orders.c.status).where(
+                        orders.c.id == order_id,
+                    ))
+                    assert status == "review"
+                    reason = await db.scalar(sa.select(outbox.c.review_reason).where(
+                        outbox.c.order_id == other_id,
+                    ))
+                    assert reason == "customer_access_epoch_changed"
+        finally:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            await engine.dispose()
 
     asyncio.run(scenario())
