@@ -7,7 +7,7 @@ Release: https://github.com/XTLS/Xray-core/releases/tag/v26.11.9
 The parameterized smoke test launches real Xray server and client processes on
 loopback and exercises both TLS/VLESS Vision and REALITY/VLESS Vision. It generates
 ephemeral client UUIDs, a TLS certificate and (for REALITY) an X25519 key pair.
-The REALITY target is an isolated local OpenSSL TLS 1.3 server with ALPN, not a
+The REALITY target is an isolated threaded local TLS 1.3 server with ALPN, not a
 public website. The request travels to a separate local HTTP origin through the
 actual VLESS data path. No external traffic or production credentials are used.
 
@@ -30,6 +30,8 @@ router/client compatibility or revocation of already-open streams. No
 deployment is performed.
 
 REALITY schema reference: https://xtls.github.io/en/config/transports/reality.html
+The target accepts concurrent TLS connections so background probes cannot
+serialize the restart scenario.
 Local target ALPN rationale: https://github.com/XTLS/Xray-core/issues/7243
 
 ## Loopback isolation

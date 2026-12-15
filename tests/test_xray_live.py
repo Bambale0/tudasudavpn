@@ -5,6 +5,8 @@ import json
 import os
 import secrets
 import socket
+import socketserver
+import ssl
 import subprocess
 import threading
 import time
@@ -195,26 +197,37 @@ def reality_pair():
 
 @contextmanager
 def run_tls_target(port, certificate, key):
-    # A local TLS 1.3 target with a non-empty EncryptedExtensions (ALPN).
-    # No public website, DNS or external network is involved.
-    with subprocess.Popen(
-        [
-            "openssl", "s_server", "-accept", f"127.0.0.1:{port}",
-            "-cert", str(certificate), "-key", str(key), "-tls1_3",
-            "-alpn", "h2,http/1.1", "-www", "-quiet",
-        ],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ) as process:
+    # REALITY may hold/probe multiple target TLS connections. A single-client
+    # openssl s_server can serialize them and obscure restart behavior.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.set_alpn_protocols(["h2", "http/1.1"])
+    context.load_cert_chain(certificate, key)
+
+    class TargetHandler(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(3)
+            try:
+                with context.wrap_socket(self.request, server_side=True) as conn:
+                    # Only TLS handshake and post-handshake records are needed;
+                    # the separate HTTP origin is the application traffic target.
+                    while conn.recv(4096):
+                        pass
+            except (OSError, ssl.SSLError):
+                pass
+
+    class TargetServer(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+
+    with TargetServer(("127.0.0.1", port), TargetHandler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         try:
-            wait_port(process, port)
             yield
         finally:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+            server.shutdown()
+            thread.join(timeout=5)
 
 
 def reality_settings(server, clients, target_port, hostname):
