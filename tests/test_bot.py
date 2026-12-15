@@ -939,7 +939,8 @@ def test_guided_trial_content_and_support(database_url):
                 async with isolated.connect() as db:
                     assert await db.scalar(sa.select(sa.func.count()).select_from(messages)) == 2
                     assert await db.scalar(sa.select(sa.func.count()).select_from(tickets)) == 1
-                    assert await db.scalar(sa.select(sa.func.count()).select_from(content_items)) == 2
+                    count = await db.scalar(sa.select(sa.func.count()).select_from(content_items))
+                    assert count == 2
         finally:
             try:
                 async with engine.begin() as db:
