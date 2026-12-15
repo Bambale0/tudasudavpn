@@ -8,10 +8,11 @@ import pytest
 import sqlalchemy as sa
 from aiogram import Bot, Dispatcher
 from aiogram.methods import AnswerCallbackQuery, SendDocument, SendMessage, SendPhoto
-from aiogram.types import Update
+from aiogram.types import ForceReply, Message, Update
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from tudasudavpn.admin_drafts import drafts
 from tudasudavpn.bot import build_router
 from tudasudavpn.bot_store import (
     BotStore,
@@ -24,6 +25,7 @@ from tudasudavpn.bot_store import (
     subscriptions,
     users,
 )
+from tudasudavpn.broadcasts import campaigns
 from tudasudavpn.config import Settings
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
 
@@ -37,9 +39,22 @@ class Telegram:
         self.bot = bot
         self.dispatcher = dispatcher
         self.api = api
+        self.prompt_id = 10000
+
+    async def answer_api(self, bot, method, **kwargs):
+        if isinstance(method, SendMessage) and isinstance(method.reply_markup, ForceReply):
+            self.prompt_id += 1
+            return Message.model_validate({
+                "message_id": self.prompt_id, "date": 1700000000,
+                "chat": {"id": method.chat_id, "type": "private"},
+                "from": {"id": bot.id, "is_bot": True, "first_name": "Test bot"},
+                "text": method.text,
+            }, context={"bot": bot})
+        return True
 
     async def send(
         self, value, *, user=USER, chat_type="private", chat_id=None, message_id=1, photo=None,
+        reply_to=None, reply_sender=None,
     ):
         self.api.reset_mock()
         actor = {"id": user, "is_bot": False, "first_name": "Test"}
@@ -53,6 +68,13 @@ class Telegram:
         }
         if photo is not None:
             payload = {"message": {**message, "from": actor, "caption": value, "photo": [photo]}}
+        elif reply_to is not None:
+            reply = {**message, "message_id": reply_to, "from": {
+                "id": self.bot.id if reply_sender is None else reply_sender,
+                "is_bot": reply_sender is None, "first_name": "Prompt",
+            }, "text": "Test prompt"}
+            payload = {"message": {**message, "from": actor, "text": value,
+                                   "reply_to_message": reply}}
         elif value.startswith("/"):
             payload = {"message": {**message, "from": actor, "text": value}}
         else:
@@ -70,8 +92,10 @@ def telegram(bot, store, cipher=None):
     dispatcher = Dispatcher()
     dispatcher.include_router(build_router(Settings("unused", frozenset({ADMIN})), store, cipher))
     api = AsyncMock(return_value=True)
+    client = Telegram(bot, dispatcher, api)
+    api.side_effect = client.answer_api
     bot.session.make_request = api
-    return Telegram(bot, dispatcher, api)
+    return client
 
 
 def test_admin_checks_every_entry_point():
@@ -142,7 +166,9 @@ def test_admin_checks_every_entry_point():
             assert denied.text == "Доступ запрещён."
             store.overview.assert_not_awaited()
             store.list_plans.assert_not_awaited()
-            for action in ("vpn:admin:new", "vpn:admin:plan:1", "vpn:admin:apply:1:1:1"):
+            for action in ("vpn:admin:new", "vpn:admin:plan:1", "vpn:admin:apply:1:1:1",
+                           "vpn:admin:pe:1:1", "vpn:admin:pr:1:1", "vpn:admin:find",
+                           "vpn:admin:bnew:all", f"vpn:admin:dsave:{uuid4().hex}"):
                 response, = await client.send(action)
                 assert response.show_alert
             for command in ("/plan_create A | 30 | 10", "/plan_edit 1 1 | A | 30 | 10"):
@@ -471,6 +497,99 @@ def test_manual_grant_confirmation_is_actor_bound(database_url):
                 assert await db.scalar(sa.select(sa.func.count()).select_from(grants).where(
                     grants.c.confirmed_at.is_not(None),
                 )) == 1
+        finally:
+            try:
+                async with engine.begin() as db:
+                    await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_guided_tariffs_search_and_broadcast(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"guided_test_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        store = BotStore(isolated)
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(metadata.create_all)
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store)
+
+                async def reply(value, msg, prompt=None, **context):
+                    return await client.send(
+                        value, user=ADMIN, message_id=msg,
+                        reply_to=prompt if prompt is not None else client.prompt_id,
+                        **context,
+                    )
+
+                _, name = await client.send("vpn:admin:new", user=ADMIN)
+                assert isinstance(name.reply_markup, ForceReply)
+                first = client.prompt_id
+                assert await reply("Ignored", 80, reply_sender=USER) == []
+                assert await client.send("Ignored", user=USER, reply_to=first) == []
+                days, = await reply("Стандарт", 81)
+                assert "срок" in days.text
+                invalid, = await reply("0", 82)
+                assert "Неверное" in invalid.text
+                stale, = await reply("Other", 83, prompt=first)
+                assert "устарел" in stale.text
+                stars, = await reply("30", 84)
+                assert "Stars" in stars.text
+                preview, = await reply("100", 85)
+                save, cancel = [r[0].callback_data for r in preview.reply_markup.inline_keyboard]
+                assert "30 дн. · 100" in preview.text
+                assert not await store.list_plans(0, 10, include_hidden=True)
+                denied, = await client.send(save, user=USER)
+                assert denied.show_alert
+                _, created = await client.send(save, user=ADMIN)
+                assert "Скрыт" in created.text
+                _, repeat = await client.send(save, user=ADMIN)
+                assert "устарел" in repeat.text
+                plan, = await store.list_plans(0, 10, include_hidden=True)
+                assert plan.name == "Стандарт" and plan.duration_days == 30
+                await client.send(f"vpn:admin:pr:{plan.id}:{plan.revision}", user=ADMIN)
+                preview, = await reply("500.25", 86)
+                save, cancel = [r[0].callback_data for r in preview.reply_markup.inline_keyboard]
+                await client.send(cancel, user=ADMIN)
+                await client.send(save, user=ADMIN)
+                assert (await store.plan(plan.id)).price_kopecks is None
+                await client.send(f"vpn:admin:pr:{plan.id}:{plan.revision}", user=ADMIN)
+                preview, = await reply("600.50", 87)
+                save = preview.reply_markup.inline_keyboard[0][0].callback_data
+                await client.send(save, user=ADMIN)
+                updated = await store.plan(plan.id)
+                assert updated.price_kopecks == 60050 and updated.revision == 2
+
+                await client.send(f"vpn:admin:pe:{plan.id}:2", user=ADMIN)
+                await reply("Премиум", 88)
+                await reply("60", 89)
+                preview, = await reply("200", 90)
+                save = preview.reply_markup.inline_keyboard[0][0].callback_data
+                await store.set_rub_price(ADMIN, plan.id, 2, 70000)
+                _, stale = await client.send(save, user=ADMIN)
+                assert "устарел" in stale.text
+                assert (await store.plan(plan.id)).name == "Стандарт"
+                await client.send("/cancel", user=ADMIN)
+                await store.register(USER)
+                await client.send("vpn:admin:find", user=ADMIN)
+                card, = await reply(str(USER), 91)
+                assert str(USER) in card.text
+
+                await client.send("vpn:admin:bnew:all", user=ADMIN)
+                preview, summary = await reply("Тестовая новость", 92)
+                assert "Тестовая новость" in preview.text
+                assert "Черновик" in summary.text
+                async with isolated.connect() as db:
+                    row = (await db.execute(sa.select(campaigns))).mappings().one()
+                    assert row["status"] == "draft" and row["body"] == "Тестовая новость"
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(drafts)) == 0
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(plans)) == 1
         finally:
             try:
                 async with engine.begin() as db:

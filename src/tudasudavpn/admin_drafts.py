@@ -97,3 +97,18 @@ class AdminDrafts:
             result = await apply(db, row)
             await db.execute(drafts.delete().where(drafts.c.actor_id == actor))
             return result
+
+
+    async def finish_reply(self, row, apply):
+        """Consume the exact reply and commit its effect atomically."""
+        async with self.engine.begin() as db:
+            current = (await db.execute(sa.select(drafts).where(
+                drafts.c.actor_id == row["actor_id"], drafts.c.id == row["id"],
+                drafts.c.step == row["step"], drafts.c.prompt_id == row["prompt_id"],
+                drafts.c.expires_at > sa.func.now(),
+            ).with_for_update())).mappings().one_or_none()
+            if current is None:
+                raise DraftConflict
+            result = await apply(db, current)
+            await db.execute(drafts.delete().where(drafts.c.actor_id == row["actor_id"]))
+            return result

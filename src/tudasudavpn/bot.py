@@ -613,7 +613,7 @@ def build_router(
         hint = f"\nТекущее значение: {current}" if current is not None else ""
         sent = await message.answer(
             f"{prefix}{prompts[row['step']]}{hint}\nДля отмены: /cancel",
-            reply_markup=ForceReply(selective=True, input_field_placeholder="Введите значение"),
+            reply_markup=ForceReply(input_field_placeholder="Введите значение"),
             parse_mode=None,
         )
         await admin_drafts().prompt(
@@ -649,7 +649,11 @@ def build_router(
 
     async def start_input(message: Message, actor: int, kind: str, step: str, data: dict):
         row = await admin_drafts().begin(actor, kind, step, data)
-        await ask_input(message, row)
+        try:
+            await ask_input(message, row)
+        except DraftConflict:
+            await message.answer("Открыт другой запрос. Используйте последний запрос.",
+                                 reply_markup=ADMIN_MENU)
 
     async def apply_input(db, row):
         data, actor = row["data"], row["actor_id"]
@@ -688,8 +692,10 @@ def build_router(
                 target = positive_id(raw)
                 if target >= 2**52:
                     raise ValueError
-                await admin_drafts().advance(row, "done", {})
-                await admin_drafts().cancel(actor.id, row["id"])
+                async def consume(_db, _row):
+                    return target
+
+                await admin_drafts().finish_reply(row, consume)
                 await show_customer(message, target)
                 return
             if step == "body":
@@ -697,11 +703,12 @@ def build_router(
                     raise ValueError
                 # Broadcast draft already snapshots the audience and is idempotent.
                 # It is never sent here: its existing confirmation remains mandatory.
-                await admin_drafts().advance(row, "done", {})
-                campaign_id = await broadcasts().draft(
-                    actor.id, message.message_id, data["segment"], raw,
-                )
-                await admin_drafts().cancel(actor.id, row["id"])
+                async def create_campaign(db, current):
+                    return await broadcasts().draft(
+                        actor.id, message.message_id, current["data"]["segment"], raw, db=db,
+                    )
+
+                campaign_id = await admin_drafts().finish_reply(row, create_campaign)
                 await show_broadcast(message, actor.id, campaign_id)
                 return
             if step == "name":
