@@ -8,26 +8,13 @@ import sqlalchemy as sa
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tudasudavpn.bot_store import metadata, subscriptions, users
+from tudasudavpn.access_policy import pending_revocation
+from tudasudavpn.bot_store import access_events as access_events
+from tudasudavpn.bot_store import subscriptions, users
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.fulfillment import assignments
 from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import orders, outbox
-
-access_events = sa.Table(
-    "customer_access_events", metadata,
-    sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),
-    sa.Column("user_id", sa.ForeignKey(users.c.id), nullable=False),
-    sa.Column("actor_id", sa.BigInteger(), nullable=False),
-    sa.Column("action", sa.String(16), nullable=False),
-    sa.Column("access_revision", sa.BigInteger(), nullable=False),
-    sa.Column("node_id", sa.Uuid()),
-    sa.Column("node_revision", sa.BigInteger()),
-    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
-              server_default=sa.func.now()),
-    sa.UniqueConstraint("user_id", "access_revision", name="uq_customer_access_revision"),
-)
-sa.Index("ix_customer_access_user", access_events.c.user_id, access_events.c.id)
 
 
 class AccessConflict(Exception):
@@ -105,16 +92,7 @@ class CustomerAdmin:
                 grants.c.user_id == user_id, grants.c.confirmed_at.is_not(None),
                 grants.c.processed_at.is_(None),
             ))
-            pending = await db.scalar(sa.select(sa.exists(
-                sa.select(1).select_from(access_events.outerjoin(
-                    nodes, access_events.c.node_id == nodes.c.id,
-                )).where(
-                    access_events.c.user_id == user_id,
-                    access_events.c.node_revision.is_not(None),
-                    sa.or_(nodes.c.id.is_(None),
-                           nodes.c.applied_revision < access_events.c.node_revision),
-                )
-            )))
+            pending = await db.scalar(sa.select(pending_revocation(user_id)))
         return CustomerCard(
             Customer(*row), sub.plan_name if sub else None, sub.expires_at if sub else None,
             bool(sub and sub.revoked_at), bool(assigned), tuple(recent),

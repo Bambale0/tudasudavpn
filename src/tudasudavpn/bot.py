@@ -1214,8 +1214,9 @@ def build_router(
             buttons.append((
                 "Отозвать ключ", f"admin:access:{user.id}:{user.access_revision}:revoke",
             ))
-        if not user.blocked and not card.revoked:
-            buttons.append(("Выдать / продлить", f"admin:grant:{user.id}"))
+        if not user.blocked and not card.pending_revocation:
+            label = "Выдать новый доступ" if card.revoked else "Выдать / продлить"
+            buttons.append((label, f"admin:grant:{user.id}"))
         buttons.extend([("Пользователи", "admin:users:0"), ADMIN_HOME])
         await message.answer("\n".join(lines), reply_markup=keyboard(*buttons))
 
@@ -1839,7 +1840,7 @@ def build_router(
         elif action.startswith("admin:grant:"):
             target = int(action.rsplit(":", 1)[1])
             card = await customer_admin().card(target)
-            if (card is None or card.customer.blocked or card.revoked
+            if (card is None or card.customer.blocked or card.pending_revocation
                     or target in settings.admin_ids):
                 await message.answer("Ручная выдача недоступна.")
             else:
