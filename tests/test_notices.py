@@ -153,7 +153,8 @@ def test_support_notice_deduplicates_without_exposing_ticket_body():
             bot.send_message.assert_awaited_once()
             call = bot.send_message.await_args
             assert call.args == (101, "Ответ поддержки")
-            assert call.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "vpn:tickets:0"
+            button = call.kwargs["reply_markup"].inline_keyboard[0][0]
+            assert button.callback_data == "vpn:tickets:0"
             await worker.notices.enqueue()
             await worker.deliver()
             assert bot.send_message.await_count == 1
