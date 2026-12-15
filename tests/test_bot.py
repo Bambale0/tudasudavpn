@@ -28,6 +28,7 @@ from tudasudavpn.bot_store import (
 from tudasudavpn.broadcasts import campaigns
 from tudasudavpn.config import Settings
 from tudasudavpn.control_store import metadata as control_metadata
+from tudasudavpn.control_store import nodes, settings_events
 from tudasudavpn.fulfillment import metadata as assignment_metadata
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
 
@@ -170,6 +171,7 @@ def test_admin_checks_every_entry_point():
             store.list_plans.assert_not_awaited()
             for action in ("vpn:admin:new", "vpn:admin:plan:1", "vpn:admin:apply:1:1:1",
                            "vpn:admin:pe:1:1", "vpn:admin:pr:1:1", "vpn:admin:find",
+                           f"vpn:admin:gs:{uuid4().hex}:1", f"vpn:admin:ne:{uuid4().hex}:1",
                            "vpn:admin:bnew:all", f"vpn:admin:dsave:{uuid4().hex}"):
                 response, = await client.send(action)
                 assert response.show_alert
@@ -594,6 +596,114 @@ def test_guided_tariffs_search_and_broadcast(database_url):
                     assert row["status"] == "draft" and row["body"] == "Тестовая новость"
                     assert await db.scalar(sa.select(sa.func.count()).select_from(drafts)) == 0
                     assert await db.scalar(sa.select(sa.func.count()).select_from(plans)) == 1
+        finally:
+            try:
+                async with engine.begin() as db:
+                    await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_guided_grants_and_node_settings(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"guided_access_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        store = BotStore(isolated)
+        node_id = uuid4()
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(control_metadata.create_all)
+                await db.run_sync(metadata.create_all)
+                await db.run_sync(assignment_metadata.create_all)
+                await db.execute(nodes.insert().values(
+                    id=node_id, token_digest=b"x" * 32, label="Old", capacity=25,
+                ))
+            await store.register(USER)
+            plan = await store.create_plan(ADMIN, 71, PlanTerms("Стандарт", 30, 100))
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store)
+
+                async def reply(text, message_id):
+                    return await client.send(
+                        text, user=ADMIN, reply_to=client.prompt_id, message_id=message_id,
+                    )
+
+                async def choose():
+                    _, menu = await client.send(f"vpn:admin:grant:{USER}", user=ADMIN)
+                    select = menu.reply_markup.inline_keyboard[0][0].callback_data
+                    assert len(select.encode()) <= 64
+                    _, prompt = await client.send(select, user=ADMIN)
+                    assert "число дней" in prompt.text
+                    return select
+
+                old = await choose()
+                _, stale = await client.send(old, user=ADMIN)
+                assert "устарел" in stale.text
+                invalid, = await reply("0", 81)
+                assert "Неверное" in invalid.text
+                preview, = await reply("-", 82)
+                assert "Добавить дней: 30" in preview.text
+                confirm, cancel = [r[0].callback_data for r in preview.reply_markup.inline_keyboard]
+                await client.send(cancel, user=ADMIN)
+                _, denied = await client.send(confirm, user=ADMIN)
+                assert "устарел" in denied.text
+
+                await choose()
+                preview, = await reply("45", 83)
+                confirm = preview.reply_markup.inline_keyboard[0][0].callback_data
+                _, accepted = await client.send(confirm, user=ADMIN)
+                assert "Запрос сохранён" in accepted.text
+                await client.send(confirm, user=ADMIN)
+                async with isolated.connect() as db:
+                    rows = (await db.execute(sa.select(grants))).mappings().all()
+                    active = [r for r in rows if r["confirmed_at"] is not None]
+                    assert len(active) == 1 and active[0]["duration_days"] == 45
+
+                await choose()
+                await store.set_rub_price(ADMIN, plan.id, plan.revision, 12300)
+                stale, = await reply("-", 84)
+                assert "изменился" in stale.text
+
+                _, card = await client.send(f"vpn:admin:node:{node_id.hex}", user=ADMIN)
+                edit = card.reply_markup.inline_keyboard[1][0].callback_data
+                _, prompt = await client.send(edit, user=ADMIN)
+                assert "название сервера" in prompt.text
+                await reply("New", 85)
+                preview, = await reply("-", 86)
+                assert "без лимита" in preview.text
+                save = preview.reply_markup.inline_keyboard[0][0].callback_data
+                await client.send(save, user=ADMIN)
+                await client.send(save, user=ADMIN)
+                async with isolated.connect() as db:
+                    row = (await db.execute(sa.select(nodes).where(
+                        nodes.c.id == node_id,
+                    ))).mappings().one()
+                    assert row["label"] == "New" and row["capacity"] is None
+                    assert row["admin_revision"] == 2
+
+                await client.send(f"vpn:admin:ne:{node_id.hex}:2", user=ADMIN)
+                await reply("Stale", 87)
+                preview, = await reply("50", 88)
+                save = preview.reply_markup.inline_keyboard[0][0].callback_data
+                from tudasudavpn.node_admin import NodeAdmin
+
+                await NodeAdmin(isolated).maintenance(ADMIN, node_id, 2, True)
+                _, stale = await client.send(save, user=ADMIN)
+                assert "устарел" in stale.text
+                async with isolated.connect() as db:
+                    row = (await db.execute(sa.select(nodes).where(
+                        nodes.c.id == node_id,
+                    ))).mappings().one()
+                    assert row["label"] == "New" and row["capacity"] is None
+                    assert row["maintenance"] is True
+                    assert await db.scalar(
+                        sa.select(sa.func.count()).select_from(settings_events)
+                    ) == 2
         finally:
             try:
                 async with engine.begin() as db:
