@@ -68,7 +68,10 @@ class BroadcastWorker:
                 recipients.c.campaign_id == row["id"], recipients.c.status == "pending",
                 recipients.c.next_attempt <= sa.func.now(),
             ).order_by(recipients.c.next_attempt, recipients.c.user_id)
-                .limit(1).with_for_update())).mappings().one()
+                .limit(1).with_for_update())).mappings().one_or_none()
+            if target is None:
+                await self._finish(db)
+                return None
             allowed = await db.scalar(sa.select(users.c.broadcast_opt_in & ~users.c.blocked)
                                       .where(users.c.id == target["user_id"]))
             condition = (recipients.c.campaign_id == row["id"]) & (
@@ -82,6 +85,15 @@ class BroadcastWorker:
             return row["id"], target["user_id"], row["body"], target["attempts"] + 1
 
     async def deliver(self) -> float:
+        async with self.engine.connect() as db:
+            # Persisted retry-after gates the whole broadcast sender even after restart.
+            retry = await db.scalar(sa.select(sa.func.max(recipients.c.next_attempt)).where(
+                recipients.c.status == "pending", recipients.c.attempts > 0,
+            ))
+            if retry is not None:
+                now = await db.scalar(sa.select(sa.func.clock_timestamp()))
+                if retry > now:
+                    return (retry - now).total_seconds()
         claimed = await self.claim()
         if claimed is None:
             return 0
@@ -135,6 +147,7 @@ class BroadcastWorker:
         # connection stays checked out; never return it locked to the pool.
         async with self.engine.connect() as lock:
             acquired = await lock.scalar(sa.select(sa.func.pg_try_advisory_lock(LOCK_ID)))
+            backend_pid = await lock.scalar(sa.select(sa.func.pg_backend_pid()))
             await lock.commit()
             if not acquired:
                 raise RuntimeError("Broadcast worker already running")
@@ -142,13 +155,17 @@ class BroadcastWorker:
                 await self.recover()
                 while True:
                     # Fail closed if the dedicated lock session is lost.
-                    await lock.execute(sa.text("SELECT 1"))
+                    if await lock.scalar(sa.select(sa.func.pg_backend_pid())) != backend_pid:
+                        raise RuntimeError("Broadcast lock session lost")
                     await lock.commit()
                     wait = await self.deliver()
                     await asyncio.sleep(max(1 / rate, wait))
             finally:
-                await lock.execute(sa.select(sa.func.pg_advisory_unlock(LOCK_ID)))
-                await lock.commit()
+                try:
+                    await lock.execute(sa.select(sa.func.pg_advisory_unlock(LOCK_ID)))
+                    await lock.commit()
+                except Exception:
+                    await lock.invalidate()
 
 
 async def main():

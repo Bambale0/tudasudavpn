@@ -24,3 +24,7 @@ the final check and Telegram accepting the send.
 Only text broadcasts are implemented here. Media, configurable subscription
 expiry reminders, editing a draft in place, and delivery telemetry beyond
 per-recipient state remain separate. No real broadcast was sent by this change.
+
+The pending retry deadline also gates new worker instances after restart. A lost
+lock-session identity fails closed. PostgreSQL and Telegram cannot participate in
+one transaction, so an already in-flight request remains inherently ambiguous.

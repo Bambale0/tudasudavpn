@@ -6,6 +6,8 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from aiogram.exceptions import TelegramRetryAfter
+from aiogram.methods import SendMessage
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tudasudavpn.bot_store import metadata, subscriptions, users
@@ -80,6 +82,25 @@ def test_broadcast_snapshot_consent_cancel_and_delivery():
             assert (await service.card(999, fourth))[1] == {"unknown": 2}
             await worker.deliver()
             assert bot.send_message.await_count == 2
+            fifth = await service.draft(999, 5, "all", "Retry")
+            await service.change(999, fifth, "confirm")
+            bot.send_message.side_effect = TelegramRetryAfter(
+                method=SendMessage(chat_id=101, text="Example"),
+                message="Synthetic rate limit", retry_after=60,
+            )
+            assert await worker.deliver() == 60
+            assert (await service.card(999, fifth))[1] == {"pending": 2}
+            restarted = BroadcastWorker(isolated, bot, frozenset({999}))
+            assert await restarted.deliver() > 0
+            assert bot.send_message.await_count == 3
+            async with isolated.begin() as db:
+                await db.execute(recipients.update().where(
+                    recipients.c.campaign_id == fifth,
+                ).values(next_attempt=sa.func.now()))
+            bot.send_message.side_effect = None
+            await restarted.deliver()
+            await restarted.deliver()
+            assert (await service.card(999, fifth))[1] == {"sent": 2}
             async with isolated.connect() as db:
                 assert await db.scalar(sa.select(sa.func.count()).select_from(
                     recipients,

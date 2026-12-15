@@ -160,7 +160,9 @@ def build_router(
             campaign_id = await broadcasts().draft(actor.id, message.message_id, segment, body)
             await show_broadcast(message, actor.id, campaign_id)
         except (ValueError, BroadcastConflict):
-            await message.answer("Команда: /broadcast all|active|inactive Текст (до 3400 символов).")
+            await message.answer(
+                "Команда: /broadcast all|active|inactive Текст (до 3400 символов).",
+            )
 
     @router.message(Command("subscribe_updates", "stop_updates"))
     async def news_consent(message: Message) -> None:
