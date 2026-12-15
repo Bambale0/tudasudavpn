@@ -18,7 +18,7 @@ confirm these flows. A lost response may require opening the relevant
 card again, not repeating a financial operation. An abandoned draft is
 replaced on the next wizard start; at most one row per administrator.
 
-This PR covers these specific flows, not a complete bot UX audit. Support and content commands remain follow-up work. No deployment or real payments are enabled here.
+This PR covers these specific flows, not a complete bot UX audit. Customer-side ticket creation/reply, expense entry and device instructions remain follow-up work. No deployment or real payments are enabled here.
 
 Audience preview creation and draft consumption share one transaction. If a
 Telegram response is lost, the saved campaign remains visible under Broadcasts.
@@ -39,3 +39,11 @@ turning the program off does not cancel already attributed rewards. Notice
 rules retain their existing enabled state when editing text or timing; toggling
 is separately confirmed. All save operations reuse the existing validation and
 revision guards in one transaction. Legacy commands remain supported.
+
+Trial settings now select a published plan and duration, or disable new claims
+with confirmation. Content items can be edited/reset from their cards, including
+photo upload as a reply to the prompt; preview precedes the versioned save.
+Support agents can reply to an open ticket from its card, with confirmation,
+credential-pattern rejection and revision checks. All three use the existing
+services and atomically consume drafts. Customer ticket commands remain intact.
+No Telegram delivery notification for support replies is introduced here.

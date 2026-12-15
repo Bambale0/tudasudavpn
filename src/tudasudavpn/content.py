@@ -2,7 +2,7 @@
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tudasudavpn.bot_store import metadata
 
@@ -37,6 +37,19 @@ class ContentConflict(Exception):
     """Unknown setting, invalid content or stale editor."""
 
 
+def validate_content(key: str, revision: int, value: str | None, *, photo: bool = False):
+    if key not in LABELS or revision < 0 or (value is not None and photo != (key == "photo")):
+        raise ContentConflict
+    if value is not None:
+        value = value.strip()
+        multiline = key in {"welcome", "instructions", "faq"}
+        if (not value or any(not c.isprintable() and not (multiline and c == "\n")
+                             for c in value)
+                or len(value.encode("utf-16-le")) // 2 > LIMITS.get(key, 48)):
+            raise ContentConflict
+    return value
+
+
 class Content:
     def __init__(self, engine: AsyncEngine):
         self.engine = engine
@@ -48,31 +61,26 @@ class Content:
 
     async def set(
         self, actor: int, key: str, revision: int, value: str | None, *, photo: bool = False,
+        db: AsyncConnection | None = None,
     ) -> None:
-        if key not in LABELS or revision < 0 or (value is not None and photo != (key == "photo")):
+        value = validate_content(key, revision, value, photo=photo)
+        if db is None:
+            async with self.engine.begin() as connection:
+                return await self.set(actor, key, revision, value, photo=photo, db=connection)
+        if revision == 0:
+            stmt = insert(content_items).values(
+                key=key, revision=1, value=value, updated_by=actor,
+            ).on_conflict_do_nothing(index_elements=[content_items.c.key])
+        else:
+            stmt = content_items.update().where(
+                content_items.c.key == key, content_items.c.revision == revision,
+            ).values(
+                value=value, revision=revision + 1, updated_by=actor,
+                updated_at=sa.func.now(),
+            )
+        result = await db.execute(stmt.returning(content_items.c.key))
+        if result.scalar_one_or_none() is None:
             raise ContentConflict
-        if value is not None:
-            value = value.strip()
-            multiline = key in {"welcome", "instructions", "faq"}
-            if (not value or any(not c.isprintable() and not (multiline and c == "\n")
-                                 for c in value)
-                    or len(value.encode("utf-16-le")) // 2 > LIMITS.get(key, 48)):
-                raise ContentConflict
-        async with self.engine.begin() as db:
-            if revision == 0:
-                stmt = insert(content_items).values(
-                    key=key, revision=1, value=value, updated_by=actor,
-                ).on_conflict_do_nothing(index_elements=[content_items.c.key])
-            else:
-                stmt = content_items.update().where(
-                    content_items.c.key == key, content_items.c.revision == revision,
-                ).values(
-                    value=value, revision=revision + 1, updated_by=actor,
-                    updated_at=sa.func.now(),
-                )
-            result = await db.execute(stmt.returning(content_items.c.key))
-            if result.scalar_one_or_none() is None:
-                raise ContentConflict
 
 
 def value_or(rows, key: str, fallback: str = "") -> str:

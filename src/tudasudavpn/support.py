@@ -3,7 +3,7 @@
 import re
 
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tudasudavpn.bot_store import metadata, users
 
@@ -118,26 +118,30 @@ class Support:
 
     async def reply(
         self, actor: int, source_message: int, ticket_id: int, revision: int, body: str,
-        *, admin: bool,
+        *, admin: bool, db: AsyncConnection | None = None,
     ) -> None:
         body = ticket_text(body, length=1000)
         kind = "admin" if admin else "customer"
-        async with self.engine.begin() as db:
-            ticket = await self._locked_ticket(db, actor, ticket_id, admin)
-            prior = await self._prior(db, actor, source_message)
-            if prior is not None:
-                if (prior["ticket_id"], prior["kind"], prior["body"]) != (ticket_id, kind, body):
-                    raise TicketConflict
-                return
-            if ticket["closed_at"] is not None or ticket["revision"] != revision:
+        if db is None:
+            async with self.engine.begin() as connection:
+                return await self.reply(
+                    actor, source_message, ticket_id, revision, body, admin=admin, db=connection,
+                )
+        ticket = await self._locked_ticket(db, actor, ticket_id, admin)
+        prior = await self._prior(db, actor, source_message)
+        if prior is not None:
+            if (prior["ticket_id"], prior["kind"], prior["body"]) != (ticket_id, kind, body):
                 raise TicketConflict
-            await db.execute(messages.insert().values(
-                ticket_id=ticket_id, actor_id=actor, source_message_id=source_message,
-                kind=kind, body=body,
-            ))
-            await db.execute(tickets.update().where(tickets.c.id == ticket_id).values(
-                revision=revision + 1, updated_at=sa.func.now(),
-            ))
+            return
+        if ticket["closed_at"] is not None or ticket["revision"] != revision:
+            raise TicketConflict
+        await db.execute(messages.insert().values(
+            ticket_id=ticket_id, actor_id=actor, source_message_id=source_message,
+            kind=kind, body=body,
+        ))
+        await db.execute(tickets.update().where(tickets.c.id == ticket_id).values(
+            revision=revision + 1, updated_at=sa.func.now(),
+        ))
 
     async def _locked_ticket(self, db, actor: int, ticket_id: int, admin: bool):
         condition = tickets.c.id == ticket_id
