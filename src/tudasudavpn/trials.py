@@ -1,7 +1,7 @@
 """One durable, non-commercial trial claim per Telegram account."""
 
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tudasudavpn.bot_store import metadata, plans, subscriptions, users
 from tudasudavpn.manual_grants import grants
@@ -73,24 +73,27 @@ class Trials:
 
     async def configure(
         self, actor: int, revision: int, enabled: bool, plan_id: int | None, days: int | None,
+        *, db: AsyncConnection | None = None,
     ) -> None:
         if enabled and (plan_id is None or days is None or not 1 <= days <= 2**31 - 1):
             raise TrialConflict
-        async with self.engine.begin() as db:
-            rule = (await db.execute(sa.select(trial_rule).where(
-                trial_rule.c.id == 1,
-            ).with_for_update())).mappings().one_or_none()
-            if rule is None or rule["revision"] != revision:
-                raise TrialConflict
-            if enabled and not await db.scalar(sa.select(sa.exists(
-                sa.select(1).where(plans.c.id == plan_id, plans.c.published),
-            ))):
-                raise TrialConflict
-            await db.execute(trial_rule.update().where(trial_rule.c.id == 1).values(
-                enabled=enabled, plan_id=plan_id if enabled else rule["plan_id"],
-                duration_days=days if enabled else rule["duration_days"],
-                revision=revision + 1, updated_by=actor,
-            ))
+        if db is None:
+            async with self.engine.begin() as connection:
+                return await self.configure(actor, revision, enabled, plan_id, days, db=connection)
+        rule = (await db.execute(sa.select(trial_rule).where(
+            trial_rule.c.id == 1,
+        ).with_for_update())).mappings().one_or_none()
+        if rule is None or rule["revision"] != revision:
+            raise TrialConflict
+        if enabled and not await db.scalar(sa.select(sa.exists(
+            sa.select(1).where(plans.c.id == plan_id, plans.c.published),
+        ))):
+            raise TrialConflict
+        await db.execute(trial_rule.update().where(trial_rule.c.id == 1).values(
+            enabled=enabled, plan_id=plan_id if enabled else rule["plan_id"],
+            duration_days=days if enabled else rule["duration_days"],
+            revision=revision + 1, updated_by=actor,
+        ))
 
     async def request(self, user_id: int) -> str:
         async with self.engine.begin() as db:

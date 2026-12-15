@@ -20,7 +20,8 @@ drafts = sa.Table(
     sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
     sa.CheckConstraint(
         "kind IN ('plan_new','plan_edit','plan_rub','user_search','broadcast',"
-        "'grant','node_edit','promo_new','promo_state','ref_rule','notice')",
+        "'grant','node_edit','promo_new','promo_state','ref_rule','notice',"
+        "'trial_rule','content','ticket_reply')",
         name="ck_admin_draft_kind",
     ),
 )

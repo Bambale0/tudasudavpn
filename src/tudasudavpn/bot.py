@@ -27,7 +27,14 @@ from tudasudavpn.admin_drafts import AdminDrafts, DraftConflict
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
 from tudasudavpn.config import Settings, can_admin
-from tudasudavpn.content import INSTRUCTIONS, WELCOME, Content, ContentConflict, value_or
+from tudasudavpn.content import (
+    INSTRUCTIONS,
+    WELCOME,
+    Content,
+    ContentConflict,
+    validate_content,
+    value_or,
+)
 from tudasudavpn.content import LABELS as CONTENT_LABELS
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
 from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
@@ -39,7 +46,7 @@ from tudasudavpn.promotions import PromoTerms, Promotions, normalize_code
 from tudasudavpn.referrals import ReferralConflict, Referrals, parse_referral
 from tudasudavpn.reissues import ReissueConflict, Reissues
 from tudasudavpn.subscription_links import LinkConflict, SubscriptionLinks
-from tudasudavpn.support import Support, TicketConflict
+from tudasudavpn.support import Support, TicketConflict, ticket_text
 from tudasudavpn.trials import TrialConflict, Trials
 
 PAGE_SIZE = 8
@@ -375,6 +382,43 @@ def build_router(
             ("Редактор бота", "admin:content"), ADMIN_HOME,
         ))
 
+    async def show_content(message: Message, key: str):
+        if key not in CONTENT_LABELS:
+            await message.answer("Элемент редактора недоступен.")
+            return
+        rows = await Content(store.engine).read(key)
+        revision = (rows.get(key) or {}).get("revision", 0)
+        if key == "photo":
+            current = "Фото задано." if value_or(rows, key) else "Фото пока не задано."
+        else:
+            current = value_or(rows, key, "Пользовательское значение не задано.")
+        await message.answer(
+            f"{CONTENT_LABELS[key]}\n\n{current}",
+            reply_markup=keyboard(
+                ("Изменить", f"admin:ce:{key}:{revision:x}"),
+                ("Сбросить", f"admin:cr:{key}:{revision:x}"),
+                ("Редактор бота", "admin:content"), ADMIN_HOME,
+            ),
+            parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+
+    async def show_trial_settings(message: Message):
+        rule = await Trials(store.engine).rule()
+        if rule is None:
+            await message.answer("Настройки пробного доступа недоступны.", reply_markup=ADMIN_MENU)
+            return
+        revision = rule["revision"]
+        state = "включён" if rule["enabled"] else "выключен"
+        buttons = [("Настроить пробный доступ", f"admin:tr:{revision:x}:1")]
+        if rule["enabled"]:
+            buttons.append(("Выключить", f"admin:tr:{revision:x}:0"))
+        buttons.append(ADMIN_HOME)
+        days = rule["duration_days"]
+        await message.answer(
+            f"Пробный доступ {state}.\nСрок: {days if days is not None else 'не задан'}",
+            reply_markup=keyboard(*buttons),
+        )
+
     async def show_tickets(message: Message, user_id: int, offset: int, *, admin: bool) -> None:
         rows = await Support(store.engine).list_tickets(
             None if admin else user_id, offset, PAGE_SIZE + 1,
@@ -420,8 +464,10 @@ def build_router(
             buttons.insert(0, ("Более новые", f"{prefix}ticket:{ticket_id}:{max(0, offset - 2)}"))
         if ticket["closed_at"] is None:
             revision = ticket["revision"]
-            command = "/ticket_reply" if admin else "/ticket_add"
-            lines.append(f"{command} {ticket_id} {revision} | Сообщение")
+            if admin:
+                buttons.insert(0, ("Ответить", f"admin:ta:{ticket_id:x}:{revision:x}"))
+            else:
+                lines.append(f"/ticket_add {ticket_id} {revision} | Сообщение")
             buttons.insert(0, ("Закрыть", f"{prefix}tclose:{ticket_id}:{revision}"))
         await message.answer("\n\n".join(lines), reply_markup=keyboard(*buttons), parse_mode=None)
 
@@ -685,6 +731,10 @@ def build_router(
         "ref_hold": "Введите число дней ожидания после выдачи VPN (0–365).",
         "notice_hours": "Введите число часов. Для напоминания — до окончания подписки.",
         "notice_body": "Введите текст уведомления (до 1000 символов).",
+        "trial_days": "Введите срок пробного доступа в днях.",
+        "content_value": "Введите новое значение.",
+        "content_photo": "Отправьте фото ответом на это сообщение.",
+        "ticket_body": "Введите ответ клиенту (до 1000 символов, без ключей и паролей).",
     }
 
     async def ask_input(message: Message, row, prefix: str = ""):
@@ -711,7 +761,25 @@ def build_router(
 
     async def input_preview(message: Message, row):
         data = row["data"]
-        if row["kind"] == "promo_new":
+        if row["kind"] == "trial_rule":
+            summary = (
+                f"Включить пробный доступ\nТариф: {data['plan_name']}\n"
+                f"Срок: {data['trial_days']} дн."
+                if data["enabled"] else
+                "Выключить новые пробные подписки? Уже выданный доступ сохранится."
+            )
+        elif row["kind"] == "content":
+            key = data["content_key"]
+            value = data["content_value"]
+            if value is not None and key == "photo":
+                await message.answer_photo(value, caption="Предпросмотр фото", protect_content=True)
+                value = "Новое фото"
+            summary = (
+                f"{CONTENT_LABELS[key]}\n{value if value is not None else 'Сбросить значение'}"
+            )
+        elif row["kind"] == "ticket_reply":
+            summary = f"Ответ в обращение #{data['ticket_id']}\n\n{data['ticket_body']}"
+        elif row["kind"] == "promo_new":
             terms = promo_terms(data)
             discount = (
                 f"{terms.discount}%" if terms.kind == "percent" else
@@ -768,6 +836,25 @@ def build_router(
 
     async def apply_input(db, row):
         data, actor = row["data"], row["actor_id"]
+        if row["kind"] == "trial_rule":
+            await Trials(store.engine).configure(
+                actor, data["revision"], data["enabled"], data.get("plan_id"),
+                data.get("trial_days"), db=db,
+            )
+            return "trial"
+        if row["kind"] == "content":
+            key = data["content_key"]
+            await Content(store.engine).set(
+                actor, key, data["revision"], data["content_value"],
+                photo=key == "photo", db=db,
+            )
+            return "content:" + key
+        if row["kind"] == "ticket_reply":
+            await Support(store.engine).reply(
+                actor, data["message_id"], data["ticket_id"], data["revision"],
+                data["ticket_body"], admin=True, db=db,
+            )
+            return f"ticket:{data['ticket_id']}"
         if row["kind"] == "promo_new":
             await Promotions(store.engine).add(
                 actor, data["promo_code"], promo_terms(data), db=db,
@@ -868,7 +955,20 @@ def build_router(
                 request = await admin_drafts().finish_reply(row, create_grant)
                 await grant_preview(message, request)
                 return
-            if step == "promo_code":
+            if step == "trial_days":
+                days = positive_id(raw)
+                if days >= 2**31:
+                    raise ValueError
+                data["trial_days"], next_step = days, "confirm"
+            elif step == "content_value":
+                data["content_value"] = validate_content(
+                    data["content_key"], data["revision"], raw,
+                )
+                next_step = "confirm"
+            elif step == "ticket_body":
+                data["ticket_body"] = ticket_text(raw, length=1000)
+                data["message_id"], next_step = message.message_id, "confirm"
+            elif step == "promo_code":
                 data["promo_code"], next_step = normalize_code(raw), "promo_amount"
             elif step == "promo_amount":
                 if raw == "-":
@@ -944,13 +1044,36 @@ def build_router(
                 await input_preview(message, updated)
             else:
                 await ask_input(message, updated)
-        except (ValueError, OverflowError):
+        except (ValueError, OverflowError, ContentConflict, TicketConflict):
             await message.answer(
                 "Неверное значение. Ответьте ещё раз на исходный запрос или /cancel.",
             )
         except (DraftConflict, BroadcastConflict, GrantConflict):
             await message.answer("Запрос изменился. Откройте раздел заново.",
                                  reply_markup=ADMIN_MENU)
+
+    @router.message(F.photo, F.reply_to_message)
+    async def guided_photo(message: Message):
+        actor, reply = message.from_user, message.reply_to_message
+        if (actor is None or not is_private(message, actor.id)
+                or not can_admin(actor.id, message.chat.type, settings.admin_ids)
+                or reply is None or reply.from_user is None
+                or reply.from_user.id != message.bot.id):
+            return
+        row = await admin_drafts().read_reply(actor.id, reply.message_id)
+        if row is None or row["kind"] != "content" or row["step"] != "content_photo":
+            await message.answer("Запрос фото устарел. Откройте редактор заново.")
+            return
+        data = dict(row["data"])
+        try:
+            data["content_value"] = validate_content(
+                "photo", data["revision"], message.photo[-1].file_id, photo=True,
+            )
+            updated = await admin_drafts().advance(row, "confirm", data)
+            await input_preview(message, updated)
+        except (ContentConflict, DraftConflict, TelegramBadRequest):
+            await message.answer("Фото не принято. Откройте редактор заново.",
+                                 reply_markup=keyboard(("Редактор бота", "admin:content")))
 
     async def show_customers(message: Message, page: int) -> None:
         rows = await customer_admin().list_users(page * PAGE_SIZE, PAGE_SIZE + 1)
@@ -1025,9 +1148,9 @@ def build_router(
         await message.answer("\n".join(lines), reply_markup=keyboard(*buttons))
 
     async def grant_plans(message: Message, row, page: int):
-        referral = row["kind"] == "ref_rule"
+        published_only = row["kind"] in {"ref_rule", "trial_rule"}
         plans = await store.list_plans(
-            page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=not referral,
+            page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=not published_only,
         )
         token = row["id"].hex
         buttons = [
@@ -1039,8 +1162,12 @@ def build_router(
         if len(plans) > PAGE_SIZE:
             buttons.append(("Далее", f"admin:gp:{token}:{page + 1}"))
         buttons.append(("Отмена", f"admin:dcancel:{token}"))
-        title = ("Выберите опубликованный тариф для бонуса." if referral
-                 else f"Выберите тариф для пользователя {row['data']['target']}.")
+        if row["kind"] == "ref_rule":
+            title = "Выберите опубликованный тариф для бонуса."
+        elif row["kind"] == "trial_rule":
+            title = "Выберите опубликованный тариф для пробного доступа."
+        else:
+            title = f"Выберите тариф для пользователя {row['data']['target']}."
         await message.answer(
             title if plans else "Нет доступных тарифов на этой странице.",
             reply_markup=keyboard(*buttons),
@@ -1255,6 +1382,8 @@ def build_router(
         r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired))?|"
         r"admin:finance(?:csv)?:(?:day|week|month)|"
         r"admin:content(?::[a-z_]{1,24})?|"
+        r"admin:c[er]:[a-z_]{1,24}:[0-9a-f]{1,16}|"
+        r"admin:tr:[0-9a-f]{1,16}:[01]|admin:ta:[0-9a-f]{1,16}:[0-9a-f]{1,16}|"
         r"(?:admin:)?tickets:[0-9]{1,9}|"
         r"(?:admin:)?ticket:[0-9]{1,19}:[0-9]{1,9}|"
         r"(?:admin:)?tclose:[0-9]{1,19}:[0-9]{1,19}|"
@@ -1367,24 +1496,41 @@ def build_router(
                 ADMIN_HOME,
             ))
         elif action.startswith("admin:content:"):
-            key = action.rsplit(":", 1)[1]
+            await show_content(message, action.rsplit(":", 1)[1])
+        elif action.startswith(("admin:ce:", "admin:cr:")):
+            _, mode, key, raw_revision = action.split(":")
             if key not in CONTENT_LABELS:
                 await message.answer("Элемент редактора недоступен.")
                 return
+            revision = int(raw_revision, 16)
             rows = await Content(store.engine).read(key)
-            revision = (rows.get(key) or {}).get("revision", 0)
-            if key == "photo":
-                current = "Фото задано." if value_or(rows, key) else "Фото пока не задано."
-                edit = f"Отправьте фото с подписью /content_photo {revision}"
+            if revision != (rows.get(key) or {}).get("revision", 0):
+                await message.answer("Настройки изменились. Откройте редактор заново.",
+                                     reply_markup=keyboard(("Редактор бота", "admin:content")))
+                return
+            data = {"content_key": key, "revision": revision}
+            if mode == "ce":
+                step = "content_photo" if key == "photo" else "content_value"
+                await start_input(message, user_id, "content", step, data)
             else:
-                current = value_or(rows, key, "Пользовательское значение не задано.")
-                edit = f"/content_edit {key} {revision} | Новый текст"
-            await message.answer(
-                f"{CONTENT_LABELS[key]}\n\n{current}\n\n{edit}\n"
-                f"/content_reset {key} {revision}",
-                reply_markup=keyboard(("Редактор бота", "admin:content"), ADMIN_HOME),
-                parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
+                data["content_value"] = None
+                draft = await admin_drafts().begin(user_id, "content", "confirm", data)
+                await input_preview(message, draft)
+        elif action.startswith("admin:ta:"):
+            _, _, raw_id, raw_revision = action.split(":")
+            try:
+                ticket_id, revision = int(raw_id, 16), int(raw_revision, 16)
+                if not 1 <= ticket_id < 2**63 or not 1 <= revision < 2**63:
+                    raise TicketConflict
+                ticket, _ = await Support(store.engine).card(ticket_id, None, 0, 1)
+                if ticket["closed_at"] is not None or ticket["revision"] != revision:
+                    raise TicketConflict
+                await start_input(message, user_id, "ticket_reply", "ticket_body", {
+                    "ticket_id": ticket_id, "revision": revision,
+                })
+            except TicketConflict:
+                await message.answer("Обращение изменилось. Откройте его заново.",
+                                     reply_markup=keyboard(("Обращения", "admin:tickets:0")))
         elif action.startswith(("tickets:", "admin:tickets:")):
             await show_tickets(message, user_id, int(action.rsplit(":", 1)[1]), admin=admin_action)
         elif action.startswith(("ticket:", "admin:ticket:", "tclose:", "admin:tclose:")):
@@ -1441,18 +1587,26 @@ def build_router(
                 text, reply_markup=keyboard(("Моя подписка", "subscription"), HOME),
             )
         elif action == "admin:trial":
+            await show_trial_settings(message)
+        elif action.startswith("admin:tr:"):
+            _, _, raw_revision, target = action.split(":")
+            revision = int(raw_revision, 16)
             rule = await Trials(store.engine).rule()
-            if rule is None:
-                await message.answer("Настройки пробного доступа недоступны.")
-                return
-            revision = rule["revision"]
-            state = "включён" if rule["enabled"] else "выключен"
-            await message.answer(
-                f"Пробный доступ {state}.\n"
-                f'/trial_settings {revision} on ID_ТАРИФА ДНИ\n'
-                f'/trial_settings {revision} off',
-                reply_markup=keyboard(ADMIN_HOME),
-            )
+            if rule is None or rule["revision"] != revision:
+                await message.answer("Настройки изменились. Откройте раздел заново.",
+                                     reply_markup=keyboard(("Пробный доступ", "admin:trial")))
+            elif target == "1":
+                draft = await admin_drafts().begin(user_id, "trial_rule", "select", {
+                    "revision": revision, "enabled": True,
+                })
+                await grant_plans(message, draft, 0)
+            elif rule["enabled"]:
+                draft = await admin_drafts().begin(user_id, "trial_rule", "confirm", {
+                    "revision": revision, "enabled": False,
+                })
+                await input_preview(message, draft)
+            else:
+                await show_trial_settings(message)
         elif action == "news":
             await message.answer(
                 "Новости и предложения — только с вашего согласия.",
@@ -1584,7 +1738,7 @@ def build_router(
             _, mode, raw_draft, value = action.split(":")
             try:
                 row = await admin_drafts().read(user_id, UUID(hex=raw_draft), "select")
-                if row is None or row["kind"] not in {"grant", "ref_rule"}:
+                if row is None or row["kind"] not in {"grant", "ref_rule", "trial_rule"}:
                     raise DraftConflict
                 if mode == "gp":
                     await grant_plans(message, row, int(value))
@@ -1593,12 +1747,12 @@ def build_router(
                     if not 1 <= plan_id <= 2**63 - 1:
                         raise DraftConflict
                     plan = await store.plan(plan_id)
-                    if plan is None or (row["kind"] == "ref_rule" and not plan.published):
+                    if plan is None or (row["kind"] != "grant" and not plan.published):
                         raise DraftConflict
                     data = dict(row["data"])
-                    if row["kind"] == "ref_rule":
+                    if row["kind"] in {"ref_rule", "trial_rule"}:
                         data.update(plan_id=plan.id, plan_name=plan.name)
-                        step = "ref_days"
+                        step = "ref_days" if row["kind"] == "ref_rule" else "trial_days"
                     else:
                         data.update(plan_id=plan.id, plan_revision=plan.revision,
                                     default_days=plan.duration_days, grant_days=plan.duration_days)
@@ -1701,12 +1855,21 @@ def build_router(
                         await show_promos(message)
                     elif result == "referrals":
                         await show_referrals(message)
+                    elif result == "trial":
+                        await show_trial_settings(message)
+                    elif isinstance(result, str) and result.startswith("content:"):
+                        await show_content(message, result.split(":", 1)[1])
+                    elif isinstance(result, str) and result.startswith("ticket:"):
+                        await show_ticket(
+                            message, user_id, int(result.split(":", 1)[1]), 0, admin=True,
+                        )
                     elif isinstance(result, str) and result.startswith("notice:"):
                         await show_notice(message, result.split(":", 1)[1])
                     else:
                         await show_plan(message, result)
                 except (DraftConflict, PlanConflict, NodeConflict, NoticeConflict,
-                        ReferralConflict, ValueError):
+                        ReferralConflict, TrialConflict, ContentConflict, TicketConflict,
+                        ValueError):
                     await message.answer(
                         "Черновик устарел или уже обработан. Откройте актуальную карточку.",
                         reply_markup=ADMIN_MENU,
