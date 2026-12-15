@@ -294,6 +294,8 @@ def build_router(
             return
         state = "включено" if row["enabled"] else "выключено"
         template = "{plan}" if kind == "payment" else "{plan}, {expiry}"
+        if kind == "support_reply":
+            template = "нет (содержание обращения не включается)"
         revision = row["revision"]
         target = 0 if row["enabled"] else 1
         await message.answer(
@@ -1447,13 +1449,13 @@ def build_router(
         r"admin:promo_new|admin:promos:[0-9]{1,9}|"
         r"admin:ps:[A-Z0-9][A-Z0-9-]{2,31}:[0-9a-f]{1,16}:[01]|"
         r"admin:rf:[0-9a-f]{1,16}:[01]|"
-        r"admin:nt:(?:payment|ready|reminder|expired):[0-9a-f]{1,16}|"
-        r"admin:ns:(?:payment|ready|reminder|expired):[0-9a-f]{1,16}:[01]|"
+        r"admin:nt:(?:payment|ready|reminder|expired|support_reply):[0-9a-f]{1,16}|"
+        r"admin:ns:(?:payment|ready|reminder|expired|support_reply):[0-9a-f]{1,16}:[01]|"
         r"admin:d(?:save|cancel):[0-9a-f]{32}|admin:bnew:(?:all|active|inactive)|"
         r"sub_link|sub_link_(?:rotate|confirm):[0-9]{1,19}|"
         r"key_(?:reissue|confirm):[0-9]{1,19}|"
         r"admin|admin:overview|admin:promos|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
-        r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired))?|"
+        r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired|support_reply))?|"
         r"admin:finance(?:csv)?:(?:day|week|month)|"
         r"admin:content(?::[a-z_]{1,24})?|"
         r"admin:c[er]:[a-z_]{1,24}:[0-9a-f]{1,16}|"

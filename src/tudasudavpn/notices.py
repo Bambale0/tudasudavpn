@@ -10,12 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from tudasudavpn.bot_store import metadata, subscriptions, users
 from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import orders, outbox
+from tudasudavpn.support import messages, tickets
 from tudasudavpn.trials import trials
 
-KINDS = ("payment", "ready", "reminder", "expired")
+KINDS = ("payment", "ready", "reminder", "expired", "support_reply")
 LABELS = {
     "payment": "Оплата", "ready": "Готовность VPN",
     "reminder": "Окончание скоро", "expired": "Доступ истёк",
+    "support_reply": "Ответ поддержки",
 }
 MAX_OFFSET_HOURS = 30 * 24
 rules = sa.Table(
@@ -29,7 +31,8 @@ rules = sa.Table(
               server_default=sa.func.now()),
     sa.Column("updated_by", sa.BigInteger()),
     sa.CheckConstraint(
-        "kind IN ('payment','ready','reminder','expired')", name="ck_service_notice_kind",
+        "kind IN ('payment','ready','reminder','expired','support_reply')",
+        name="ck_service_notice_kind",
     ),
     sa.CheckConstraint(
         "offset_hours BETWEEN 0 AND 720 AND (kind <> 'reminder' OR offset_hours > 0)",
@@ -65,6 +68,12 @@ def notice_events(kind: str):
     """Current source events. Upcoming/expired notices are keyed by exact UTC expiry."""
     now = sa.func.now()
     empty_expiry = sa.cast(sa.null(), sa.DateTime(timezone=True))
+    if kind == "support_reply":
+        return sa.select(
+            sa.cast(messages.c.id, sa.String).label("event_key"), tickets.c.user_id,
+            sa.literal("").label("plan_name"), empty_expiry.label("expires_at"),
+            messages.c.created_at.label("event_at"),
+        ).select_from(messages.join(tickets)).where(messages.c.kind == "admin")
     if kind == "payment":
         return sa.select(
             sa.cast(orders.c.id, sa.String).label("event_key"), orders.c.user_id,
@@ -118,6 +127,8 @@ def notice_events(kind: str):
 def validate_notice(kind: str, revision: int, hours: int, body: str) -> str:
     body = body.strip()
     fields = {"{plan}"} if kind == "payment" else {"{plan}", "{expiry}"}
+    if kind == "support_reply":
+        fields = set()
     remainder = re.sub(r"\{[^{}]*\}", lambda m: "" if m[0] in fields else m[0], body)
     if (kind not in KINDS or revision < 1 or not 0 <= hours <= MAX_OFFSET_HOURS
             or (kind == "reminder" and hours == 0) or not 1 <= len(body) <= 1000
@@ -175,7 +186,11 @@ class Notices:
                 ).select_from(events.join(users, users.c.id == events.c.user_id)).where(
                     ~users.c.blocked, ~existing, due <= sa.func.now(),
                     due >= sa.func.now() - timedelta(days=1), due >= rule["enabled_since"],
-                ).order_by(due, events.c.event_key, events.c.user_id).limit(limit)
+                )
+                if kind == "support_reply":
+                    # Never resurrect historical ticket replies on enabling this rule.
+                    batch = batch.where(events.c.event_at >= rule["enabled_since"])
+                batch = batch.order_by(due, events.c.event_key, events.c.user_id).limit(limit)
                 await db.execute(insert(jobs).from_select(
                     ["kind", "event_key", "user_id", "plan_name", "expires_at"], batch,
                 ).on_conflict_do_nothing())

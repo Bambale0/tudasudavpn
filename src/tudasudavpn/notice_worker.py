@@ -8,7 +8,7 @@ from datetime import timedelta
 import sqlalchemy as sa
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import LinkPreviewOptions
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from tudasudavpn.bot_store import users
@@ -68,9 +68,14 @@ class NoticeWorker:
             ))
         status, wait = "unknown", 0
         try:
+            extra = {}
+            if job["kind"] == "support_reply":
+                extra["reply_markup"] = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="Мои обращения", callback_data="vpn:tickets:0"),
+                ]])
             await self.bot.send_message(
                 job["user_id"], render_notice(body, job), parse_mode=None,
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
+                link_preview_options=LinkPreviewOptions(is_disabled=True), **extra,
             )
             status = "sent"
         except TelegramRetryAfter as exc:
