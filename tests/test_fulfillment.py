@@ -14,6 +14,7 @@ from tudasudavpn.bot_store import key_reissues, plans, subscriptions, users
 from tudasudavpn.bot_store import metadata as bot_metadata
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.control_store import metadata as control_metadata
+from tudasudavpn.customer_admin import CustomerAdmin
 from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, metadata
 from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import Billing, Payment, orders, outbox
@@ -466,3 +467,76 @@ def test_referral_bonus_requires_payment_and_node_ack(stage, refunded):
         assert stage.worker.process_manual(grant_id) == "complete"
         assert stage.subscription() is not None
         assert stage.worker.process_manual(grant_id) == "complete"
+
+
+@pytest.mark.parametrize("action", ["revoke", "block"])
+@pytest.mark.parametrize("paid_before_change", [False, True])
+def test_revocation_fences_previous_order_even_after_unblock(stage, action, paid_before_change):
+    if paid_before_change:
+        order_id = stage.pay()
+    else:
+        order_id = uuid4()
+        stage.billing.create_order(
+            order_id, 123, stage.plan_id, 1, "https://shop.example.invalid",
+        )
+
+    async def change():
+        engine = create_async_engine(stage.engine.url, hide_parameters=True)
+        try:
+            isolated = engine.execution_options(
+                schema_translate_map=stage.engine.get_execution_options()["schema_translate_map"],
+            )
+            admin = CustomerAdmin(isolated, stage.control.cipher)
+            revision = await admin.change(999, 123, 1, action)
+            if action == "block":
+                await admin.change(999, 123, revision, "unblock")
+        finally:
+            await engine.dispose()
+
+    asyncio.run(change())
+    if not paid_before_change:
+        provider_id = uuid4()
+        payment = Payment(provider_id, order_id, 100000, "succeeded", True, True, 0, None)
+        stage.payments[provider_id] = payment
+        stage.billing.apply(payment)
+
+    assert stage.billing.order(order_id)["status"] == "paid"
+    assert stage.worker.process(order_id) == "review"
+    assert stage.job(order_id)["review_reason"] == "customer_access_epoch_changed"
+    assert stage.job(order_id)["node_revision"] is None
+    assert stage.subscription() is None
+    assert stage.control.fetch(stage.reg.node_id, stage.reg.token) is None
+    # A new explicitly authorized purchase can proceed; prior money is retained
+    # for refund/review rather than silently re-used to restore access.
+    fresh = stage.pay()
+    assert stage.billing.order(fresh)["access_epoch"] == 2
+    assert stage.worker.process(fresh) == "waiting_ack"
+    stage.ack()
+    assert stage.worker.process(fresh) == "complete"
+    stage.refund(order_id)
+    assert stage.worker.process_refund(order_id) == "refund_reconciled"
+    assert stage.subscription() is not None
+
+
+def test_prepared_order_cannot_finalize_after_admin_revoke(stage):
+    order = stage.pay()
+    assert stage.worker.process(order) == "waiting_ack"
+    snapshot = stage.ack()
+    assert len(snapshot.credentials) == 1
+
+    async def change():
+        engine = create_async_engine(stage.engine.url, hide_parameters=True)
+        try:
+            isolated = engine.execution_options(
+                schema_translate_map=stage.engine.get_execution_options()["schema_translate_map"],
+            )
+            admin = CustomerAdmin(isolated, stage.control.cipher)
+            await admin.change(999, 123, 2, "revoke")
+        finally:
+            await engine.dispose()
+
+    asyncio.run(change())
+    assert stage.ack().credentials == ()
+    assert stage.worker.process(order) == "review"
+    assert stage.job(order)["review_reason"] == "customer_access_epoch_changed"
+    assert stage.subscription() is None

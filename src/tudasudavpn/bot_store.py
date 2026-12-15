@@ -15,6 +15,8 @@ users = sa.Table(
     sa.Column("blocked", sa.Boolean(), nullable=False, server_default=sa.false()),
     sa.Column("broadcast_opt_in", sa.Boolean(), nullable=False, server_default=sa.false()),
     sa.Column("access_revision", sa.BigInteger(), nullable=False, server_default="1"),
+    sa.Column("access_epoch", sa.BigInteger(), nullable=False, server_default="1"),
+    sa.CheckConstraint("access_epoch > 0", name="ck_telegram_access_epoch"),
     sa.CheckConstraint("access_revision > 0", name="ck_telegram_access_revision"),
     sa.CheckConstraint("id > 0 AND id < 4503599627370496", name="ck_telegram_user_id"),
 )

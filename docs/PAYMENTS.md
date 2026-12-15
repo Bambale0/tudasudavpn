@@ -60,3 +60,17 @@ References:
 - https://yookassa.ru/developers/payment-acceptance/getting-started/payment-process
 - https://yookassa.ru/developers/using-api/webhooks
 - https://core.telegram.org/bots/payments-stars
+
+## Administrative revocation fence
+
+Each purchase intent snapshots the customer's access epoch under the same row
+lock used for block/revoke. Block and revoke advance the epoch; unblock and
+ordinary renewals do not. Fulfillment rechecks it before preparing or
+finalizing access. Payment observations and refunds remain durable, but stale
+orders enter operator review instead of restoring revoked access. Existing
+provider checkout links may still complete; money must be reconciled, not
+silently dropped. The migration conservatively fences unresolved legacy
+orders for accounts with past block/revoke events or an active block. Stop
+old fulfillment writers before migration; downgrade requires reconciliation.
+A prepared or historically revoked subscription may require manual resolution
+before a new grant. No automatic refund or production payment is enabled.

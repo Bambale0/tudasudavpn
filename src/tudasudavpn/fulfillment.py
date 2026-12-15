@@ -181,6 +181,10 @@ class Fulfillment:
             ).with_for_update()).mappings().one()
             if customer["blocked"]:
                 return self._review(db, order_id, "customer_blocked")
+            # A revoke/block is a permanent fence for earlier purchase intents.
+            # Ordinary subscription renewals change the revision, not this epoch.
+            if row["access_epoch"] != customer["access_epoch"]:
+                return self._review(db, order_id, "customer_access_epoch_changed")
             if db.scalar(sa.select(pending_key_reissue(user_id))):
                 return "waiting_key_reissue"
             if db.scalar(sa.select(prepared_trial(user_id))):
