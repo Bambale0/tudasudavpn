@@ -23,6 +23,7 @@ from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.config import Settings, can_admin
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
+from tudasudavpn.node_admin import NodeAdmin, NodeConflict
 from tudasudavpn.payments import pending_fulfillment
 
 PAGE_SIZE = 8
@@ -47,6 +48,7 @@ ADMIN_MENU = keyboard(
     ("Сводка", "admin:overview"),
     ("Управление тарифами", "admin:catalog:0"),
     ("👥 Пользователи", "admin:users:0"),
+    ("VPN-серверы", "admin:nodes:0"),
     HOME,
 )
 
@@ -88,6 +90,7 @@ def qr_png(config: bytes) -> bytes:
 def build_router(
     settings: Settings, store: BotStore, cipher: Fernet | None = None,
     control_cipher: Fernet | None = None,
+    node_freshness: int = 120,
 ) -> Router:
     router = Router()
     def customer_admin() -> CustomerAdmin:
@@ -112,6 +115,77 @@ def build_router(
             await message.answer("Доступ запрещён.")
             return
         await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+
+    def node_admin() -> NodeAdmin:
+        return NodeAdmin(store.engine, control_cipher)
+
+    health_labels = {
+        "revoked": "Токен отозван", "offline": "Нет свежей связи",
+        "uninitialized": "Первая синхронизация", "sync_pending": "Ожидает подтверждения",
+        "synced": "Синхронизирован",
+    }
+
+    async def show_nodes(message: Message, page: int) -> None:
+        rows = await node_admin().list_nodes(page * PAGE_SIZE, PAGE_SIZE + 1)
+        buttons = []
+        for item in rows[:PAGE_SIZE]:
+            label = item.label or item.id.hex[:8]
+            buttons.append((f"{label} · {health_labels[item.health(node_freshness)]}",
+                            f"admin:node:{item.id.hex}"))
+        if page:
+            buttons.append(("Назад", f"admin:nodes:{page - 1}"))
+        if len(rows) > PAGE_SIZE:
+            buttons.append(("Далее", f"admin:nodes:{page + 1}"))
+        buttons.append(ADMIN_HOME)
+        await message.answer(
+            "VPN-серверы" if rows else "Нет зарегистрированных VPN-серверов.",
+            reply_markup=keyboard(*buttons),
+        )
+
+    async def show_node(message: Message, node_id: UUID) -> None:
+        card = await node_admin().card(node_id)
+        if card is None:
+            await message.answer("Сервер не найден.", reply_markup=keyboard(ADMIN_HOME))
+            return
+        capacity = card.capacity if card.capacity is not None else "не задана"
+        active = card.active_keys if card.active_keys is not None else "недоступно"
+        mode = "Обслуживание" if card.maintenance else "Приём новых ключей"
+        await message.answer(
+            f"{card.label or 'VPN-сервер'}\nID: {card.id}\n"
+            f"Связь: {health_labels[card.health(node_freshness)]}\n"
+            f"Контур: {'тестовый' if card.test else 'не тестовый'}\n"
+            f"Режим: {mode}\nНазначений: {card.assigned}\n"
+            f"Неистёкших ключей в конфигурации: {active}\nВместимость: {capacity}\n"
+            f"Версия узла: {card.applied}/{card.desired}\n"
+            f"Настройки: /node_edit {card.id.hex} {card.revision} Вместимость | Название\n"
+            "Вместимость — число ключей, не число подключений. '-' снимает лимит.",
+            reply_markup=keyboard(
+                ("Возобновить приём" if card.maintenance else "Режим обслуживания",
+                 f"admin:nm:{card.id.hex}:{card.revision:x}"),
+                ("Серверы", "admin:nodes:0"), ADMIN_HOME,
+            ),
+        )
+
+    @router.message(Command("node_edit"))
+    async def edit_node(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            identity, label = (message.text or "").split("|", 1)
+            _, raw_id, revision, capacity = identity.split()
+            node_id = UUID(raw_id)
+            await node_admin().edit(
+                actor.id, node_id, positive_id(revision), label.strip(),
+                None if capacity == "-" else positive_id(capacity),
+            )
+        except (ValueError, NodeConflict):
+            await message.answer("Проверьте команду и актуальную версию настроек сервера.")
+            return
+        await show_node(message, node_id)
 
     async def show_customers(message: Message, page: int) -> None:
         rows = await customer_admin().list_users(page * PAGE_SIZE, PAGE_SIZE + 1)
@@ -362,7 +436,9 @@ def build_router(
         r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01]|"
         r"admin:users:[0-9]{1,9}|admin:user:[0-9]{1,16}|"
         r"admin:(?:access|commit):[0-9]{1,16}:[0-9]{1,19}:(?:block|unblock|revoke)|"
-        r"admin:grant:[0-9]{1,16}|admin:grant(?:ok|cancel):[0-9a-f]{32})\Z",
+        r"admin:grant:[0-9]{1,16}|admin:grant(?:ok|cancel):[0-9a-f]{32}|"
+        r"admin:nodes:[0-9]{1,9}|admin:node:[0-9a-f]{32}|"
+        r"admin:n(?:m|c):[0-9a-f]{32}:[0-9a-f]{1,16})\Z",
     ))
     async def navigate(callback: CallbackQuery) -> None:
         message = callback.message
@@ -391,6 +467,36 @@ def build_router(
             )
         elif action.startswith(("catalog:", "admin:catalog:")):
             await show_plans(message, int(action.rsplit(":", 1)[1]), admin=admin_action)
+        elif action.startswith("admin:nodes:"):
+            await show_nodes(message, int(action.rsplit(":", 1)[1]))
+        elif action.startswith("admin:node:"):
+            await show_node(message, UUID(hex=action.rsplit(":", 1)[1]))
+        elif action.startswith(("admin:nm:", "admin:nc:")):
+            _, mode, raw_id, raw_revision = action.split(":")
+            node_id, revision = UUID(hex=raw_id), int(raw_revision, 16)
+            try:
+                if not 1 <= revision <= 2**63 - 1:
+                    raise NodeConflict
+                card = await node_admin().card(node_id)
+                if card is None or card.revision != revision:
+                    raise NodeConflict
+                if mode == "nm":
+                    prompt = ("Возобновить приём?" if card.maintenance else
+                              "Остановить приём новых ключей? Действующие сохранятся.")
+                    await message.answer(
+                        prompt, reply_markup=keyboard(
+                            ("Подтвердить", f"admin:nc:{raw_id}:{raw_revision}"),
+                            ("Отмена", f"admin:node:{raw_id}"),
+                        ),
+                    )
+                else:
+                    await node_admin().maintenance(
+                        user_id, node_id, revision, not card.maintenance,
+                    )
+                    await show_node(message, node_id)
+            except NodeConflict:
+                await message.answer("Настройки изменились. Откройте актуальную карточку.",
+                                     reply_markup=keyboard(("Сервер", f"admin:node:{raw_id}")))
         elif action.startswith("admin:grant:"):
             target = int(action.rsplit(":", 1)[1])
             card = await customer_admin().card(target)
@@ -532,7 +638,12 @@ async def main() -> None:
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
         control_cipher = Fernet(control_key) if control_key else None
-        dispatcher.include_router(build_router(settings, BotStore(engine), cipher, control_cipher))
+        freshness = int(os.environ.get("VPN_NODE_FRESHNESS_SECONDS", "120"))
+        if not 1 <= freshness <= 3600:
+            raise ValueError("Invalid node freshness threshold")
+        dispatcher.include_router(
+            build_router(settings, BotStore(engine), cipher, control_cipher, freshness),
+        )
         async with Bot(token=settings.bot_token) as bot:
             await dispatcher.start_polling(
                 bot,

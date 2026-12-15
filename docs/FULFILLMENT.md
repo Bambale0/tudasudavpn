@@ -34,7 +34,7 @@ the job needs review instead of silently consuming payment. Jobs with
 review_reason require operator intervention. Existing unmanaged or revoked
 subscriptions are never overwritten by the worker. A missing/modified assigned
 key also requires review. No automatic refund, dispute reconciliation, manual
-review UI, capacity scheduling, or live node enrollment is introduced here.
+review UI or live node enrollment is introduced here.
 If payment is refunded between preparation and ACK, the job is held for review;
 automatic revocation/restitution of a prepared key or already-issued subscription
 is not yet implemented. Test-node isolation is mandatory until these gaps close.
@@ -42,3 +42,5 @@ is not yet implemented. Test-node isolation is mandatory until these gaps close.
 ACK is evidence of the node's last confirmed reconciliation, not proof of
 current client connectivity or immediate termination of existing sessions.
 REALITY and a real Telegram test-shop flow still need dedicated smoke testing.
+
+See [NODES.md](NODES.md) for staging node pools, capacity and maintenance admission.
