@@ -1,0 +1,272 @@
+import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+from cryptography.fernet import Fernet
+
+from tudasudavpn.bot_store import metadata as bot_metadata
+from tudasudavpn.bot_store import plans, subscriptions, users
+from tudasudavpn.control_store import ControlStore, nodes
+from tudasudavpn.control_store import metadata as control_metadata
+from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, metadata
+from tudasudavpn.manual_grants import grants
+from tudasudavpn.payments import Billing, Payment, orders, outbox
+
+
+class Stage:
+    def __init__(self, engine):
+        self.engine = engine
+        self.control = ControlStore(engine, Fernet(Fernet.generate_key()))
+        self.cipher = Fernet(Fernet.generate_key())
+        self.reg = self.control.register(test_fulfillment=True)
+        self.control.fetch(self.reg.node_id, self.reg.token)
+        self.provider = Mock()
+        self.payments = {}
+        self.provider.get.side_effect = lambda provider_id: self.payments[provider_id]
+        self.billing = Billing(engine, self.provider)
+        self.worker = Fulfillment(
+            self.billing, self.control, self.cipher,
+            TestNode(self.reg.node_id, "vless://{uuid}@vpn.example.invalid:443"),
+        )
+        with engine.begin() as db:
+            db.execute(users.insert(), [{"id": 123}, {"id": 456}])
+            self.plan_id = db.execute(plans.insert().values(
+                name="Example", duration_days=30, price_stars=100,
+                price_kopecks=100000, published=True,
+            ).returning(plans.c.id)).scalar_one()
+
+    def pay(self, user_id=123):
+        order_id, provider_id = uuid4(), uuid4()
+        self.billing.create_order(
+            order_id, user_id, self.plan_id, 1, "https://shop.example.invalid",
+        )
+        payment = Payment(provider_id, order_id, 100000, "succeeded", True, True, 0, None)
+        self.payments[provider_id] = payment
+        self.billing.apply(payment)
+        return order_id
+
+    def job(self, order_id):
+        with self.engine.connect() as db:
+            return db.execute(sa.select(outbox).where(
+                outbox.c.order_id == order_id,
+            )).mappings().one()
+
+    def subscription(self, user_id=123):
+        with self.engine.connect() as db:
+            return db.execute(sa.select(subscriptions).where(
+                subscriptions.c.user_id == user_id,
+            )).mappings().one_or_none()
+
+    def ack(self):
+        snapshot = self.control.fetch(self.reg.node_id, self.reg.token)
+        self.control.acknowledge(self.reg.node_id, self.reg.token, snapshot.revision)
+        return snapshot
+
+
+@pytest.fixture
+def stage():
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("PostgreSQL integration database not configured")
+    engine = sa.create_engine(url, hide_parameters=True)
+    schema = f"fulfill_test_{uuid4().hex}"
+    isolated = engine.execution_options(schema_translate_map={None: schema})
+    try:
+        with engine.begin() as db:
+            db.execute(sa.schema.CreateSchema(schema))
+        control_metadata.create_all(isolated)
+        bot_metadata.create_all(isolated)
+        metadata.create_all(isolated)
+        yield Stage(isolated)
+    finally:
+        with engine.begin() as db:
+            db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+        engine.dispose()
+
+
+def test_paid_order_ack_gate_and_duplicate_workers(stage):
+    order = stage.pay()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: stage.worker.process(order), range(2)))
+    assert results == ["waiting_ack", "waiting_ack"]
+    assert stage.subscription() is None
+    target = stage.job(order)
+    assert target["node_revision"] == 1
+    assert target["processed_at"] is None
+    assert stage.worker.process(order) == "waiting_ack"
+    snapshot = stage.ack()
+    assert len(snapshot.credentials) == 1
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: stage.worker.process(order), range(2)))
+    assert results == ["complete", "complete"]
+    sub = stage.subscription()
+    assert sub["expires_at"] == target["target_expires_at"]
+    config = stage.cipher.decrypt(bytes(sub["encrypted_config"]))
+    assert str(snapshot.credentials[0].secret).encode() in config
+    assert stage.job(order)["processed_at"] is not None
+
+
+def test_concurrent_renewals_keep_same_key_and_each_add_once(stage):
+    first, second = stage.pay(), stage.pay()
+    assert stage.worker.process(first) == "waiting_ack"
+    assert stage.worker.process(second) == "waiting_previous_order"
+    original = stage.ack().credentials[0]
+    assert stage.worker.process(first) == "complete"
+    initial = stage.subscription()
+    assert stage.worker.process(second) == "waiting_ack"
+    assert stage.subscription()["expires_at"] == initial["expires_at"]
+    renewed = stage.ack().credentials[0]
+    assert renewed.key_id == original.key_id and renewed.secret == original.secret
+    assert renewed.expires_at == original.expires_at + 30 * 86400
+    assert stage.worker.process(second) == "complete"
+    assert stage.worker.process(second) == "complete"
+    assert stage.subscription()["expires_at"].timestamp() == renewed.expires_at
+    assert stage.subscription()["encrypted_config"] == initial["encrypted_config"]
+
+
+def test_no_issue_for_unapproved_node(stage):
+    order = stage.pay()
+    with stage.engine.begin() as db:
+        db.execute(nodes.update().where(nodes.c.id == stage.reg.node_id).values(
+            test_fulfillment=False,
+        ))
+    assert stage.worker.process(order) == "waiting_test_node"
+    assert stage.subscription() is None
+    assert stage.job(order)["node_revision"] is None
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(assignments)) == 0
+
+
+def test_refunded_before_grant_requires_review(stage):
+    order = stage.pay()
+    provider_id = stage.billing.order(order)["provider_id"]
+    stage.payments[provider_id] = replace(stage.payments[provider_id], refunded=100000)
+    assert stage.worker.process(order) == "review"
+    assert stage.job(order)["review_reason"] == "payment_not_verified"
+    assert stage.subscription() is None
+    assert stage.control.fetch(stage.reg.node_id, stage.reg.token) is None
+
+
+def test_newer_snapshot_without_ack_does_not_activate(stage):
+    first, second = stage.pay(), stage.pay(456)
+    assert stage.worker.process(first) == "waiting_ack"
+    stage.ack()
+    assert stage.worker.process(second) == "waiting_ack"
+    assert stage.worker.process(first) == "waiting_ack"
+    assert stage.subscription() is None
+    stage.ack()
+    assert stage.worker.process(first) == "complete"
+    assert stage.worker.process(second) == "complete"
+
+
+def test_unpaid_order_never_creates_assignment(stage):
+    order = uuid4()
+    stage.billing.create_order(order, 123, stage.plan_id, 1, "https://shop.example.invalid")
+    assert stage.worker.process(order) == "waiting_payment"
+    assert stage.control.fetch(stage.reg.node_id, stage.reg.token) is None
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(orders.c.status).where(orders.c.id == order)) == "creating"
+
+
+def manual_request(stage, *, user=123, confirmed=True, days=15):
+    grant_id = uuid4()
+    with stage.engine.begin() as db:
+        revision = db.scalar(sa.select(users.c.access_revision).where(users.c.id == user))
+        db.execute(grants.insert().values(
+            id=grant_id, request_key=grant_id.hex, actor_id=999, user_id=user,
+            access_revision=revision, plan_id=stage.plan_id, plan_revision=1,
+            plan_name="Example", duration_days=days,
+            confirmed_at=sa.func.now() if confirmed else None,
+        ))
+    return grant_id
+
+
+def test_manual_grant_and_extension_share_ack_without_payments(stage):
+    grant = manual_request(stage)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: stage.worker.process_manual(grant), range(2)))
+    assert results == ["waiting_ack", "waiting_ack"]
+    assert stage.subscription() is None
+    original = stage.ack().credentials[0]
+    assert stage.worker.process_manual(grant) == "complete"
+    assert stage.worker.process_manual(grant) == "complete"
+    extension = manual_request(stage, days=7)
+    assert stage.worker.process_manual(extension) == "waiting_ack"
+    renewed = stage.ack().credentials[0]
+    assert renewed.secret == original.secret
+    assert renewed.expires_at == original.expires_at + 7 * 86400
+    assert stage.worker.process_manual(extension) == "complete"
+    assert stage.subscription()["expires_at"].timestamp() == renewed.expires_at
+    stage.provider.get.assert_not_called()
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(orders)) == 0
+
+
+def test_paid_order_waits_for_prepared_manual_grant(stage):
+    grant = manual_request(stage)
+    assert stage.worker.process_manual(grant) == "waiting_ack"
+    order = stage.pay()
+    assert stage.worker.process(order) == "waiting_previous_order"
+    stage.ack()
+    assert stage.worker.process_manual(grant) == "complete"
+    assert stage.worker.process(order) == "waiting_ack"
+    stage.ack()
+    assert stage.worker.process(order) == "complete"
+
+
+def test_unconfirmed_and_blocked_manual_grants_never_provision(stage):
+    draft = manual_request(stage, confirmed=False)
+    assert stage.worker.process_manual(draft) == "waiting_confirmation"
+    confirmed = manual_request(stage)
+    with stage.engine.begin() as db:
+        db.execute(users.update().where(users.c.id == 123).values(
+            blocked=True, access_revision=2,
+        ))
+    assert stage.worker.process_manual(confirmed) == "review"
+    assert stage.control.fetch(stage.reg.node_id, stage.reg.token) is None
+
+
+def test_capacity_is_serialized_across_concurrent_orders(stage):
+    with stage.engine.begin() as db:
+        db.execute(nodes.update().where(nodes.c.id == stage.reg.node_id).values(capacity=1))
+    first, second = stage.pay(), stage.pay(456)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(stage.worker.process, (first, second)))
+    assert sorted(results) == ["waiting_ack", "waiting_node_admission"]
+    snapshot = stage.ack()
+    assert len(snapshot.credentials) == 1
+    winner = first if results[0] == "waiting_ack" else second
+    assert stage.worker.process(winner) == "complete"
+
+
+def test_maintenance_redirects_new_assignment_and_preserves_renewal(stage):
+    first = stage.pay()
+    assert stage.worker.process(first) == "waiting_ack"
+    original = stage.ack().credentials[0]
+    assert stage.worker.process(first) == "complete"
+    spare = stage.control.register(test_fulfillment=True)
+    stage.control.fetch(spare.node_id, spare.token)
+    worker = Fulfillment(stage.billing, stage.control, stage.cipher, (
+        TestNode(stage.reg.node_id, "vless://{uuid}@first.example.invalid:443"),
+        TestNode(spare.node_id, "vless://{uuid}@second.example.invalid:443"),
+    ))
+    with stage.engine.begin() as db:
+        db.execute(nodes.update().where(nodes.c.id == stage.reg.node_id).values(
+            maintenance=True, capacity=1,
+        ))
+    second = stage.pay(456)
+    assert worker.process(second) == "waiting_ack"
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(assignments.c.node_id).where(
+            assignments.c.user_id == 456,
+        )) == spare.node_id
+    renewal = stage.pay()
+    assert worker.process(renewal) == "waiting_ack"
+    updated = stage.ack().credentials[0]
+    assert updated.secret == original.secret
+    assert updated.expires_at == original.expires_at + 30 * 86400
+    assert worker.process(renewal) == "complete"

@@ -1,0 +1,358 @@
+import asyncio
+import os
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+from aiogram import Bot, Dispatcher
+from aiogram.methods import AnswerCallbackQuery, SendDocument, SendMessage, SendPhoto
+from aiogram.types import Update
+from cryptography.fernet import Fernet
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from tudasudavpn.bot import build_router
+from tudasudavpn.bot_store import (
+    BotStore,
+    PlanConflict,
+    PlanTerms,
+    metadata,
+    plan_events,
+    plans,
+    settings,
+    subscriptions,
+    users,
+)
+from tudasudavpn.config import Settings
+from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
+
+USER = 123456789012
+ADMIN = USER + 1
+SECOND_USER = USER + 2
+
+
+class Telegram:
+    def __init__(self, bot, dispatcher, api):
+        self.bot = bot
+        self.dispatcher = dispatcher
+        self.api = api
+
+    async def send(self, value, *, user=USER, chat_type="private", chat_id=None):
+        self.api.reset_mock()
+        actor = {"id": user, "is_bot": False, "first_name": "Test"}
+        message = {
+            "message_id": 1,
+            "date": 1700000000,
+            "chat": {
+                "id": chat_id if chat_id is not None else user,
+                "type": chat_type,
+            },
+        }
+        if value.startswith("/"):
+            payload = {"message": {**message, "from": actor, "text": value}}
+        else:
+            payload = {"callback_query": {
+                "id": "test", "from": actor, "chat_instance": "test",
+                "message": message, "data": value,
+            }}
+        await self.dispatcher.feed_update(
+            self.bot, Update.model_validate({"update_id": 1, **payload}),
+        )
+        return [call.args[1] for call in self.api.await_args_list]
+
+
+def telegram(bot, store, cipher=None):
+    dispatcher = Dispatcher()
+    dispatcher.include_router(build_router(Settings("unused", frozenset({ADMIN})), store, cipher))
+    api = AsyncMock(return_value=True)
+    bot.session.make_request = api
+    return Telegram(bot, dispatcher, api)
+
+
+def test_admin_checks_every_entry_point():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(bot, store)
+            assert (await client.send("/admin"))[0].text == "Доступ запрещён."
+            assert await client.send("/admin", user=ADMIN, chat_type="group", chat_id=-1) == []
+            for action in ("vpn:admin", "vpn:admin:overview", "vpn:admin:catalog:0"):
+                for context in (
+                    {},
+                    {"user": ADMIN, "chat_type": "group", "chat_id": -1},
+                    {"user": ADMIN, "chat_id": USER},
+                ):
+                    response, = await client.send(action, **context)
+                    assert isinstance(response, AnswerCallbackQuery)
+                    assert response.show_alert
+            for action in ("vpn:admin:users:0", "vpn:admin:user:123",
+                           "vpn:admin:commit:123:1:block"):
+                denied, = await client.send(action)
+                assert denied.show_alert
+            denied, = await client.send("/grant 123 1 1")
+            assert denied.text == "Доступ запрещён."
+            denied, = await client.send(f"vpn:admin:grantok:{uuid4().hex}")
+            assert denied.show_alert
+            for action in ("vpn:admin:nodes:0", f"vpn:admin:node:{uuid4().hex}",
+                           f"vpn:admin:nc:{uuid4().hex}:1"):
+                denied, = await client.send(action)
+                assert denied.show_alert
+            denied, = await client.send(f"/node_edit {uuid4().hex} 1 10 | Test")
+            assert denied.text == "Доступ запрещён."
+            denied, = await client.send("/broadcast all Test")
+            assert denied.text == "Доступ запрещён."
+            for action in ("vpn:admin:broadcasts", f"vpn:admin:bcgo:{uuid4().hex}",
+                           f"vpn:admin:bcstop:{uuid4().hex}"):
+                denied, = await client.send(action)
+                assert denied.show_alert
+            denied, = await client.send("/user 123")
+            assert denied.text == "Доступ запрещён."
+            store.overview.assert_not_awaited()
+            store.list_plans.assert_not_awaited()
+            for action in ("vpn:admin:new", "vpn:admin:plan:1", "vpn:admin:apply:1:1:1"):
+                response, = await client.send(action)
+                assert response.show_alert
+            for command in ("/plan_create A | 30 | 10", "/plan_edit 1 1 | A | 30 | 10"):
+                response, = await client.send(command)
+                assert response.text == "Доступ запрещён."
+            store.create_plan.assert_not_awaited()
+            store.edit_plan.assert_not_awaited()
+            store.plan.assert_not_awaited()
+            store.set_plan_visibility.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+@pytest.fixture
+def database_url():
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("PostgreSQL integration database not configured")
+    return url
+
+
+def test_private_menu_with_postgres(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"bot_test_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        cipher = Fernet(Fernet.generate_key())
+        config = b"vless://synthetic@example.invalid"
+        expiry = datetime.now(timezone.utc) + timedelta(days=1)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as connection:
+                await connection.run_sync(metadata.create_all)
+                await connection.execute(plans.insert(), [
+                    {"name": f"Тариф {i}", "price_stars": i + 1, "duration_days": 10,
+                     "published": i < 9}
+                    for i in range(10)
+                ])
+                await connection.execute(
+                    settings.insert().values(name="support_contact", value="@test_support"),
+                )
+            store = BotStore(isolated)
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store, cipher)
+                assert await client.send("/start", chat_type="group", chat_id=-1) == []
+                await asyncio.gather(*(store.register(USER) for _ in range(6)))
+                home, = await client.send("/start")
+                assert isinstance(home, SendMessage)
+                assert [row[0].callback_data for row in home.reply_markup.inline_keyboard] == [
+                    "vpn:catalog:0", "vpn:subscription", "vpn:instructions", "vpn:support",
+                    "vpn:news",
+                ]
+                _, news = await client.send("vpn:news")
+                assert [row[0].callback_data for row in news.reply_markup.inline_keyboard] == [
+                    "vpn:news:on", "vpn:news:off", "vpn:home",
+                ]
+                for action, expected in (("vpn:news:on", True), ("vpn:news:off", False)):
+                    await client.send(action)
+                    async with isolated.connect() as connection:
+                        consent = sa.select(users.c.broadcast_opt_in).where(users.c.id == USER)
+                        assert await connection.scalar(consent) is expected
+                await client.send("/start", user=SECOND_USER)
+                _, first = await client.send("vpn:catalog:0")
+                assert "Тариф 0" in first.text and "Тариф 8" not in first.text
+                assert first.reply_markup.inline_keyboard[0][0].callback_data == "vpn:catalog:1"
+                _, second = await client.send("vpn:catalog:1")
+                assert "Тариф 8" in second.text and "Тариф 9" not in second.text
+                _, support = await client.send("vpn:support")
+                assert support.text == "@test_support"
+                _, instructions = await client.send("vpn:instructions")
+                assert "VLESS" in instructions.text
+                _, empty = await client.send("vpn:subscription")
+                assert empty.text == "У вас пока нет подписки."
+
+                async with isolated.begin() as connection:
+                    await connection.execute(subscriptions.insert().values(
+                        user_id=USER, plan_name="Тариф 0", expires_at=expiry,
+                        encrypted_config=cipher.encrypt(config),
+                    ))
+                    user_count = sa.select(sa.func.count()).select_from(users)
+                    assert await connection.scalar(user_count) == 2
+
+                _, subscription = await client.send("vpn:subscription")
+                assert "Активна" in subscription.text
+                _, download = await client.send("vpn:config")
+                assert isinstance(download, SendDocument)
+                assert download.document.data == config and download.protect_content
+                _, photo = await client.send("vpn:qr")
+                assert isinstance(photo, SendPhoto)
+                assert photo.photo.data.startswith(b"\x89PNG") and photo.protect_content
+                _, denied = await client.send("vpn:config", user=SECOND_USER)
+                assert denied.text == "Конфигурация сейчас недоступна."
+                forbidden, = await client.send("vpn:qr", chat_type="group", chat_id=-1)
+                assert forbidden.show_alert
+
+                admin, = await client.send("/admin", user=ADMIN)
+                assert admin.reply_markup.inline_keyboard is not None
+                _, overview = await client.send("vpn:admin:overview", user=ADMIN)
+                assert "Пользователи: 2" in overview.text
+                assert "Опубликованные тарифы: 9" in overview.text
+                assert "Активные подписки: 1" in overview.text
+                _, catalog = await client.send("vpn:admin:catalog:1", user=ADMIN)
+                assert "Тариф 9 · 10 дн. · 10 ⭐ · скрыт" in catalog.text
+
+                for change in (
+                    {"expires_at": expiry - timedelta(days=2)},
+                    {"expires_at": expiry, "revoked_at": datetime.now(timezone.utc)},
+                ):
+                    async with isolated.begin() as connection:
+                        await connection.execute(
+                            subscriptions.update().where(subscriptions.c.user_id == USER)
+                            .values(**change),
+                        )
+                    _, denied = await client.send("vpn:qr")
+                    assert denied.text == "Конфигурация сейчас недоступна."
+                    _, inactive = await client.send("vpn:subscription")
+                    assert "Неактивна" in inactive.text
+                    assert len(inactive.reply_markup.inline_keyboard) == 1
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(sa.schema.DropSchema(schema, cascade=True,
+                                                                 if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_admin_plan_lifecycle(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"plan_test_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as connection:
+                await connection.run_sync(metadata.create_all)
+            store = BotStore(isolated)
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store)
+                command = "/plan_create Старт | 30 | 100"
+                for _ in range(2):
+                    created, = await client.send(command, user=ADMIN)
+                    assert "Скрыт" in created.text
+                plan, = await store.list_plans(0, 10, include_hidden=True)
+                assert not await store.list_plans(0, 10, include_hidden=False)
+                _, confirmation = await client.send(
+                    f"vpn:admin:vis:{plan.id}:1:1", user=ADMIN,
+                )
+                assert "Подтвердить" in confirmation.reply_markup.inline_keyboard[0][0].text
+                assert not await store.list_plans(0, 10, include_hidden=False)
+                _, published = await client.send(
+                    f"vpn:admin:apply:{plan.id}:1:1", user=ADMIN,
+                )
+                assert "Опубликован" in published.text
+                assert len(await store.list_plans(0, 10, include_hidden=False)) == 1
+                _, stale = await client.send(f"vpn:admin:apply:{plan.id}:1:1", user=ADMIN)
+                assert "Тариф изменился" in stale.text
+                edited, = await client.send(
+                    f"/plan_edit {plan.id} 2 | Стандарт | 60 | 180", user=ADMIN,
+                )
+                assert "60 дн. · 180 ⭐" in edited.text
+                _, hidden = await client.send(
+                    f"vpn:admin:apply:{plan.id}:3:0", user=ADMIN,
+                )
+                assert "Скрыт" in hidden.text
+                assert not await store.list_plans(0, 10, include_hidden=False)
+                with pytest.raises(PlanConflict):
+                    await store.edit_plan(ADMIN, plan.id, 2, PlanTerms("Stale", 1, 1))
+            async with isolated.connect() as connection:
+                actions = (await connection.execute(
+                    sa.select(plan_events.c.action).order_by(plan_events.c.id)
+                )).scalars().all()
+                assert actions == ["create", "publish", "edit", "hide"]
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(sa.schema.DropSchema(schema, cascade=True,
+                                                                 if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("name,days,price", [
+    ("", 1, 1), ("x\ny", 1, 1), ("x|y", 1, 1), ("X", 0, 1),
+    ("X", 1, -1), ("X", 1, 2147483648),
+])
+def test_invalid_plan_terms(name, days, price):
+    with pytest.raises(ValueError):
+        PlanTerms(name, days, price)
+
+
+def test_manual_grant_confirmation_is_actor_bound(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"grant_test_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(metadata.create_all)
+                await db.execute(users.insert().values(id=USER))
+                plan_id = (await db.execute(plans.insert().values(
+                    name="Example", duration_days=30, price_stars=100,
+                ).returning(plans.c.id))).scalar_one()
+            service = ManualGrants(isolated)
+            first = await service.draft(ADMIN, 123, USER, 1, plan_id, 7)
+            repeated = await service.draft(ADMIN, 123, USER, 1, plan_id, 7)
+            assert first["id"] == repeated["id"]
+            canceled = await service.draft(ADMIN, 125, USER, 1, plan_id, 7)
+            assert await service.cancel(ADMIN, canceled["id"]) == USER
+            assert await service.cancel(ADMIN, canceled["id"]) == USER
+            with pytest.raises(GrantConflict):
+                await service.confirm(ADMIN, canceled["id"])
+            assert not await service.pending(USER)
+            with pytest.raises(GrantConflict):
+                await service.confirm(SECOND_USER, first["id"])
+            with pytest.raises(GrantConflict):
+                await service.confirm(ADMIN, first["id"], protected_ids={USER})
+            await service.confirm(ADMIN, first["id"])
+            await service.confirm(ADMIN, first["id"])
+            with pytest.raises(GrantConflict):
+                await service.cancel(ADMIN, first["id"])
+            assert await service.pending(USER)
+            second = await service.draft(ADMIN, 124, USER, 1, plan_id, 7)
+            with pytest.raises(GrantConflict):
+                await service.confirm(ADMIN, second["id"])
+            async with isolated.connect() as db:
+                assert await db.scalar(sa.select(sa.func.count()).select_from(grants).where(
+                    grants.c.confirmed_at.is_not(None),
+                )) == 1
+        finally:
+            try:
+                async with engine.begin() as db:
+                    await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())

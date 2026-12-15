@@ -1,0 +1,28 @@
+import os
+
+from alembic import context
+from sqlalchemy import create_engine, pool
+
+from tudasudavpn.bot_store import metadata as bot_metadata
+from tudasudavpn.broadcasts import campaigns
+from tudasudavpn.control_store import metadata as control_metadata
+from tudasudavpn.customer_admin import access_events
+from tudasudavpn.fulfillment import metadata as fulfillment_metadata
+from tudasudavpn.payments import orders
+
+assert orders.metadata is bot_metadata and access_events.metadata is bot_metadata
+assert campaigns.metadata is bot_metadata
+metadata = [control_metadata, bot_metadata, fulfillment_metadata]
+
+url = os.environ["DATABASE_URL"]
+if context.is_offline_mode():
+    context.configure(url=url, target_metadata=metadata, literal_binds=True)
+    with context.begin_transaction():
+        context.run_migrations()
+else:
+    engine = create_engine(url, poolclass=pool.NullPool, hide_parameters=True)
+    with engine.connect() as connection:
+        context.configure(connection=connection, target_metadata=metadata)
+        with context.begin_transaction():
+            context.run_migrations()
+    engine.dispose()
