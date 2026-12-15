@@ -17,6 +17,16 @@ for managed-key revocation; without it the operation fails closed.
 
 A revocation is pending until the node ACKs the revision; offline nodes and
 already-established sessions may still pass traffic. A queued paid order whose
-key was revoked can require manual resolution. Reissuing an entitlement, manual
-grant/extend and refund handling are separate follow-up work. No sales or live
+key was revoked can require manual resolution. Reissuing revoked entitlements and refund handling are separate follow-up work. No sales or live
 deployment enabled. Restrict the bot environment and database permissions.
+
+Manual issuance/extension on the isolated test node: open a customer card, choose
+«Выдать / продлить», select the plan ID, and submit /grant with the displayed
+customer revision and optional custom days. Confirm within ten minutes in the
+same administrator account. Confirmed requests are separate from payment records.
+The shared fulfillment worker waits for the node ACK before finalizing. Repeated
+confirmations are idempotent; blocked or changed customer access requires review.
+Revoked or unmanaged subscriptions are not reissued automatically. No live sales.
+
+Cancel permanently invalidates an unconfirmed request; a confirmed request cannot
+be silently canceled using the old preview. A repeated cancellation is harmless.

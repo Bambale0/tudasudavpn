@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from tudasudavpn.bot_store import subscriptions, users
 from tudasudavpn.control_store import ControlStore, nodes
+from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import Billing, billing_from_env, orders, outbox
 from tudasudavpn.vpn import Credential
 
@@ -125,107 +126,160 @@ class Fulfillment:
             if other_pending:
                 return "waiting_previous_order"
 
-            assignment = db.execute(sa.select(assignments).where(
-                assignments.c.user_id == user_id,
-            )).mappings().one_or_none()
-            previous = db.execute(sa.select(subscriptions).where(
-                subscriptions.c.user_id == user_id,
+            if db.scalar(sa.select(sa.exists(sa.select(1).select_from(grants).where(
+                grants.c.user_id == user_id, grants.c.node_revision.is_not(None),
+                grants.c.processed_at.is_(None),
+            )))):
+                return "waiting_previous_order"
+            return self._advance(db, row, job, outbox, outbox.c.order_id, order_id)
+
+    def process_manual(self, grant_id: UUID) -> str:
+        with self.billing.engine.begin() as db:
+            job = db.execute(sa.select(grants).where(
+                grants.c.id == grant_id,
             ).with_for_update()).mappings().one_or_none()
-            if previous is not None and (assignment is None or previous["revoked_at"] is not None):
-                return self._review(db, order_id, "existing_subscription_requires_review")
-            if assignment is not None and assignment["node_id"] != self.node.node_id:
-                return self._review(db, order_id, "node_assignment_changed")
-
-            node, keys = self.control.locked_snapshot(db, self.node.node_id)
-            if not node["test_fulfillment"] or node["token_digest"] is None:
-                return "waiting_test_node"
-            now = db.scalar(sa.select(sa.func.clock_timestamp()))
-            fresh_since = now - timedelta(seconds=self.node.freshness_seconds)
-            if node["last_seen"] is None or node["last_seen"] < fresh_since:
-                return "waiting_test_node"
-            current = None
-            if assignment is not None:
-                current = next((c for c in keys if c.key_id == assignment["key_id"]), None)
-                if current is None:
-                    return self._review(db, order_id, "assigned_key_missing")
-                config = self.cipher.decrypt(bytes(assignment["encrypted_config"]))
-                if urlsplit(config.decode("ascii")).username != str(current.secret):
-                    return self._review(db, order_id, "assigned_key_changed")
-
-            if job["node_revision"] is not None:
-                if (current is None
-                        or current.expires_at != int(job["target_expires_at"].timestamp())
-                        or current.expires_at <= now.timestamp()):
-                    return self._review(db, order_id, "target_credential_changed_or_expired")
-                if (node["applied_revision"] != node["desired_revision"]
-                        or node["applied_revision"] < job["node_revision"]
-                        or node["last_ack_at"] is None or node["last_ack_at"] < fresh_since):
-                    return "waiting_ack"
-                statement = insert(subscriptions).values(
-                    user_id=user_id, plan_name=row["plan_name"],
-                    expires_at=job["target_expires_at"], revoked_at=None,
-                    encrypted_config=assignment["encrypted_config"],
-                ).on_conflict_do_update(index_elements=[subscriptions.c.user_id], set_={
-                    "plan_name": row["plan_name"], "expires_at": job["target_expires_at"],
-                    "encrypted_config": assignment["encrypted_config"],
-                })
-                db.execute(statement)
-                db.execute(users.update().where(users.c.id == user_id).values(
-                    access_revision=users.c.access_revision + 1,
-                ))
-                db.execute(outbox.update().where(outbox.c.order_id == order_id).values(
-                    processed_at=sa.func.now(),
-                ))
+            if job is None or job["confirmed_at"] is None or job["canceled_at"] is not None:
+                return "waiting_confirmation"
+            if job["processed_at"] is not None:
                 return "complete"
-
-            if previous is not None:
-                if current is None or current.expires_at != int(previous["expires_at"].timestamp()):
-                    return self._review(db, order_id, "subscription_key_mismatch")
-            elif assignment is not None:
-                return self._review(db, order_id, "assignment_without_subscription")
-            try:
-                base = max(now, previous["expires_at"]) if previous is not None else now
-                expiry = datetime.fromtimestamp(
-                    int((base + timedelta(days=row["duration_days"])).timestamp()), timezone.utc,
-                )
-            except (OverflowError, OSError, ValueError):
-                return self._review(db, order_id, "invalid_subscription_duration")
-            if current is None:
-                credential = Credential(uuid4(), uuid4(), int(expiry.timestamp()))
-                db.execute(assignments.insert().values(
-                    user_id=user_id, node_id=self.node.node_id, key_id=credential.key_id,
-                    encrypted_config=self.cipher.encrypt(self.node.config(credential.secret)),
+            if job["review_reason"] is not None:
+                return "review"
+            user_id = job["user_id"]
+            customer = db.execute(sa.select(users).where(
+                users.c.id == user_id,
+            ).with_for_update()).mappings().one()
+            def review(reason):
+                db.execute(grants.update().where(grants.c.id == grant_id).values(
+                    review_reason=reason,
                 ))
-            else:
-                credential = Credential(current.key_id, current.secret, int(expiry.timestamp()))
-            target = tuple(c for c in keys if c.key_id != credential.key_id) + (credential,)
-            revision = self.control.publish_in_transaction(
-                db, self.node.node_id, node["desired_revision"], target,
-            )
+                return "review"
+            if customer["blocked"]:
+                return review("customer_blocked")
+            if db.scalar(sa.select(sa.exists(sa.select(1).select_from(orders.join(outbox)).where(
+                orders.c.user_id == user_id, outbox.c.node_revision.is_not(None),
+                outbox.c.processed_at.is_(None),
+            )))):
+                return "waiting_previous_order"
+            expected = job["access_revision"] + (1 if job["node_revision"] is not None else 0)
+            if customer["access_revision"] != expected:
+                return review("customer_access_changed")
+            return self._advance(db, job, job, grants, grants.c.id, grant_id)
+
+    def _advance(self, db, row, job, job_table, job_key, job_id) -> str:
+        """Shared desired-state and fresh ACK transition for paid and manual requests."""
+        user_id = row["user_id"]
+
+        def review(reason):
+            db.execute(job_table.update().where(job_key == job_id).values(review_reason=reason))
+            return "review"
+
+        assignment = db.execute(sa.select(assignments).where(
+            assignments.c.user_id == user_id,
+        )).mappings().one_or_none()
+        previous = db.execute(sa.select(subscriptions).where(
+            subscriptions.c.user_id == user_id,
+        ).with_for_update()).mappings().one_or_none()
+        if previous is not None and (assignment is None or previous["revoked_at"] is not None):
+            return review("existing_subscription_requires_review")
+        if assignment is not None and assignment["node_id"] != self.node.node_id:
+            return review("node_assignment_changed")
+
+        node, keys = self.control.locked_snapshot(db, self.node.node_id)
+        if not node["test_fulfillment"] or node["token_digest"] is None:
+            return "waiting_test_node"
+        now = db.scalar(sa.select(sa.func.clock_timestamp()))
+        fresh_since = now - timedelta(seconds=self.node.freshness_seconds)
+        if node["last_seen"] is None or node["last_seen"] < fresh_since:
+            return "waiting_test_node"
+        current = None
+        if assignment is not None:
+            current = next((c for c in keys if c.key_id == assignment["key_id"]), None)
+            if current is None:
+                return review("assigned_key_missing")
+            config = self.cipher.decrypt(bytes(assignment["encrypted_config"]))
+            if urlsplit(config.decode("ascii")).username != str(current.secret):
+                return review("assigned_key_changed")
+
+        if job["node_revision"] is not None:
+            if (current is None
+                    or current.expires_at != int(job["target_expires_at"].timestamp())
+                    or current.expires_at <= now.timestamp()):
+                return review("target_credential_changed_or_expired")
+            if (node["applied_revision"] != node["desired_revision"]
+                    or node["applied_revision"] < job["node_revision"]
+                    or node["last_ack_at"] is None or node["last_ack_at"] < fresh_since):
+                return "waiting_ack"
+            statement = insert(subscriptions).values(
+                user_id=user_id, plan_name=row["plan_name"],
+                expires_at=job["target_expires_at"], revoked_at=None,
+                encrypted_config=assignment["encrypted_config"],
+            ).on_conflict_do_update(index_elements=[subscriptions.c.user_id], set_={
+                "plan_name": row["plan_name"], "expires_at": job["target_expires_at"],
+                "encrypted_config": assignment["encrypted_config"],
+            })
+            db.execute(statement)
             db.execute(users.update().where(users.c.id == user_id).values(
                 access_revision=users.c.access_revision + 1,
             ))
-            db.execute(outbox.update().where(outbox.c.order_id == order_id).values(
-                node_revision=revision, target_expires_at=expiry,
+            db.execute(job_table.update().where(job_key == job_id).values(
+                processed_at=sa.func.now(),
             ))
-            return "waiting_ack"
+            return "complete"
+
+        if previous is not None:
+            if current is None or current.expires_at != int(previous["expires_at"].timestamp()):
+                return review("subscription_key_mismatch")
+        elif assignment is not None:
+            return review("assignment_without_subscription")
+        try:
+            base = max(now, previous["expires_at"]) if previous is not None else now
+            expiry = datetime.fromtimestamp(
+                int((base + timedelta(days=row["duration_days"])).timestamp()), timezone.utc,
+            )
+        except (OverflowError, OSError, ValueError):
+            return review("invalid_subscription_duration")
+        if current is None:
+            credential = Credential(uuid4(), uuid4(), int(expiry.timestamp()))
+            db.execute(assignments.insert().values(
+                user_id=user_id, node_id=self.node.node_id, key_id=credential.key_id,
+                encrypted_config=self.cipher.encrypt(self.node.config(credential.secret)),
+            ))
+        else:
+            credential = Credential(current.key_id, current.secret, int(expiry.timestamp()))
+        target = tuple(c for c in keys if c.key_id != credential.key_id) + (credential,)
+        revision = self.control.publish_in_transaction(
+            db, self.node.node_id, node["desired_revision"], target,
+        )
+        db.execute(users.update().where(users.c.id == user_id).values(
+            access_revision=users.c.access_revision + 1,
+        ))
+        db.execute(job_table.update().where(job_key == job_id).values(
+            node_revision=revision, target_expires_at=expiry,
+        ))
+        return "waiting_ack"
 
     def run_due(self, *, limit: int = 20, retry_seconds: int = 60) -> int:
+        paid = self._run_due(outbox, outbox.c.order_id, self.process, limit, retry_seconds)
+        manual = self._run_due(grants, grants.c.id, self.process_manual, limit, retry_seconds,
+                               grants.c.confirmed_at.is_not(None))
+        return paid + manual
+
+    def _run_due(self, table, key, process, limit, retry_seconds, *conditions) -> int:
         if not 1 <= limit <= 100 or not 1 <= retry_seconds <= 3600:
             raise ValueError("Invalid fulfillment worker limits")
         with self.billing.engine.begin() as db:
-            ids = db.execute(sa.select(outbox.c.order_id).where(
-                outbox.c.processed_at.is_(None), outbox.c.review_reason.is_(None),
-                outbox.c.next_attempt <= sa.func.now(),
-            ).order_by(outbox.c.next_attempt, outbox.c.order_id).limit(limit)
+            ids = db.execute(sa.select(key).where(
+                table.c.processed_at.is_(None), table.c.review_reason.is_(None),
+                table.c.next_attempt <= sa.func.now(), *conditions,
+            ).order_by(table.c.next_attempt, key).limit(limit)
                 .with_for_update(skip_locked=True)).scalars().all()
             if ids:
-                db.execute(outbox.update().where(outbox.c.order_id.in_(ids)).values(
+                db.execute(table.update().where(key.in_(ids)).values(
                     next_attempt=datetime.now(timezone.utc) + timedelta(seconds=retry_seconds),
                 ))
         for order_id in ids:
             try:
-                self.process(order_id)
+                process(order_id)
             except Exception:
                 # Exceptions may contain decrypted configuration; only log opaque order ID.
                 log.warning("VPN fulfillment retry required for order %s", order_id)

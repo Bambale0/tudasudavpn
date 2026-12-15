@@ -25,6 +25,7 @@ from tudasudavpn.bot_store import (
     users,
 )
 from tudasudavpn.config import Settings
+from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
 
 USER = 123456789012
 ADMIN = USER + 1
@@ -89,6 +90,10 @@ def test_admin_checks_every_entry_point():
                            "vpn:admin:commit:123:1:block"):
                 denied, = await client.send(action)
                 assert denied.show_alert
+            denied, = await client.send("/grant 123 1 1")
+            assert denied.text == "Доступ запрещён."
+            denied, = await client.send(f"vpn:admin:grantok:{uuid4().hex}")
+            assert denied.show_alert
             denied, = await client.send("/user 123")
             assert denied.text == "Доступ запрещён."
             store.overview.assert_not_awaited()
@@ -279,3 +284,53 @@ def test_admin_plan_lifecycle(database_url):
 def test_invalid_plan_terms(name, days, price):
     with pytest.raises(ValueError):
         PlanTerms(name, days, price)
+
+
+def test_manual_grant_confirmation_is_actor_bound(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"grant_test_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(metadata.create_all)
+                await db.execute(users.insert().values(id=USER))
+                plan_id = (await db.execute(plans.insert().values(
+                    name="Example", duration_days=30, price_stars=100,
+                ).returning(plans.c.id))).scalar_one()
+            service = ManualGrants(isolated)
+            first = await service.draft(ADMIN, 123, USER, 1, plan_id, 7)
+            repeated = await service.draft(ADMIN, 123, USER, 1, plan_id, 7)
+            assert first["id"] == repeated["id"]
+            canceled = await service.draft(ADMIN, 125, USER, 1, plan_id, 7)
+            assert await service.cancel(ADMIN, canceled["id"]) == USER
+            assert await service.cancel(ADMIN, canceled["id"]) == USER
+            with pytest.raises(GrantConflict):
+                await service.confirm(ADMIN, canceled["id"])
+            assert not await service.pending(USER)
+            with pytest.raises(GrantConflict):
+                await service.confirm(SECOND_USER, first["id"])
+            with pytest.raises(GrantConflict):
+                await service.confirm(ADMIN, first["id"], protected_ids={USER})
+            await service.confirm(ADMIN, first["id"])
+            await service.confirm(ADMIN, first["id"])
+            with pytest.raises(GrantConflict):
+                await service.cancel(ADMIN, first["id"])
+            assert await service.pending(USER)
+            second = await service.draft(ADMIN, 124, USER, 1, plan_id, 7)
+            with pytest.raises(GrantConflict):
+                await service.confirm(ADMIN, second["id"])
+            async with isolated.connect() as db:
+                assert await db.scalar(sa.select(sa.func.count()).select_from(grants).where(
+                    grants.c.confirmed_at.is_not(None),
+                )) == 1
+        finally:
+            try:
+                async with engine.begin() as db:
+                    await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())

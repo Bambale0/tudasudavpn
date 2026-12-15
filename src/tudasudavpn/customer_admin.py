@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from tudasudavpn.bot_store import metadata, subscriptions, users
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.fulfillment import assignments
+from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import orders, outbox
 
 access_events = sa.Table(
@@ -51,6 +52,7 @@ class CustomerCard:
     recent_orders: tuple
     pending_revocation: bool
     pending_fulfillment: int
+    pending_manual: int
 
 
 class CustomerAdmin:
@@ -88,6 +90,10 @@ class CustomerAdmin:
             waiting = await db.scalar(sa.select(sa.func.count()).select_from(
                 orders.join(outbox),
             ).where(orders.c.user_id == user_id, outbox.c.processed_at.is_(None)))
+            manual = await db.scalar(sa.select(sa.func.count()).select_from(grants).where(
+                grants.c.user_id == user_id, grants.c.confirmed_at.is_not(None),
+                grants.c.processed_at.is_(None),
+            ))
             pending = await db.scalar(sa.select(sa.exists(
                 sa.select(1).select_from(access_events.outerjoin(
                     nodes, access_events.c.node_id == nodes.c.id,
@@ -101,7 +107,7 @@ class CustomerAdmin:
         return CustomerCard(
             Customer(*row), sub.plan_name if sub else None, sub.expires_at if sub else None,
             bool(sub and sub.revoked_at), bool(assigned), tuple(recent),
-            bool(pending), int(waiting or 0),
+            bool(pending), int(waiting or 0), int(manual or 0),
         )
 
     async def change(
