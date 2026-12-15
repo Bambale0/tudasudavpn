@@ -22,6 +22,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
                   server_default=sa.func.now()),
         sa.Column("confirmed_at", sa.DateTime(timezone=True)),
+        sa.Column("canceled_at", sa.DateTime(timezone=True)),
         sa.Column("next_attempt", sa.DateTime(timezone=True), nullable=False,
                   server_default=sa.func.now()),
         sa.Column("node_revision", sa.BigInteger()),

@@ -27,3 +27,6 @@ same administrator account. Confirmed requests are separate from payment records
 The shared fulfillment worker waits for the node ACK before finalizing. Repeated
 confirmations are idempotent; blocked or changed customer access requires review.
 Revoked or unmanaged subscriptions are not reissued automatically. No live sales.
+
+Cancel permanently invalidates an unconfirmed request; a confirmed request cannot
+be silently canceled using the old preview. A repeated cancellation is harmless.

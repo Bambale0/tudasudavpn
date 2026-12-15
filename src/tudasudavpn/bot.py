@@ -206,7 +206,7 @@ def build_router(
             "Оплата не создаётся. Активация после подтверждения VPN-сервера.",
             reply_markup=keyboard(
                 ("Подтвердить", f"admin:grantok:{request['id'].hex}"),
-                ("Отмена", f"admin:user:{target}"),
+                ("Отмена", f"admin:grantcancel:{request['id'].hex}"),
             ),
         )
 
@@ -362,7 +362,7 @@ def build_router(
         r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01]|"
         r"admin:users:[0-9]{1,9}|admin:user:[0-9]{1,16}|"
         r"admin:(?:access|commit):[0-9]{1,16}:[0-9]{1,19}:(?:block|unblock|revoke)|"
-        r"admin:grant:[0-9]{1,16}|admin:grantok:[0-9a-f]{32})\Z",
+        r"admin:grant:[0-9]{1,16}|admin:grant(?:ok|cancel):[0-9a-f]{32})\Z",
     ))
     async def navigate(callback: CallbackQuery) -> None:
         message = callback.message
@@ -409,6 +409,7 @@ def build_router(
             try:
                 request = await ManualGrants(store.engine).confirm(
                     user_id, UUID(hex=action.rsplit(":", 1)[1]),
+                    protected_ids=settings.admin_ids,
                 )
                 await message.answer(
                     "Запрос сохранён. Подписка изменится после подтверждения сервера.",
@@ -416,6 +417,17 @@ def build_router(
                 )
             except GrantConflict:
                 await message.answer("Запрос устарел или недоступен. Создайте новый.")
+        elif action.startswith("admin:grantcancel:"):
+            try:
+                target = await ManualGrants(store.engine).cancel(
+                    user_id, UUID(hex=action.rsplit(":", 1)[1]),
+                )
+                await message.answer(
+                    "Ручная выдача отменена.",
+                    reply_markup=keyboard(("Карточка", f"admin:user:{target}")),
+                )
+            except GrantConflict:
+                await message.answer("Запрос недоступен или уже подтверждён.")
         elif action.startswith("admin:users:"):
             await show_customers(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith("admin:user:"):

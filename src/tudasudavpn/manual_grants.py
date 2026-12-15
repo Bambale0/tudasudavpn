@@ -23,6 +23,7 @@ grants = sa.Table(
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
               server_default=sa.func.now()),
     sa.Column("confirmed_at", sa.DateTime(timezone=True)),
+    sa.Column("canceled_at", sa.DateTime(timezone=True)),
     sa.Column("next_attempt", sa.DateTime(timezone=True), nullable=False,
               server_default=sa.func.now()),
     sa.Column("node_revision", sa.BigInteger()),
@@ -97,12 +98,13 @@ class ManualGrants:
                 raise GrantConflict
             return result
 
-    async def confirm(self, actor: int, grant_id: UUID):
+    async def confirm(self, actor: int, grant_id: UUID, *, protected_ids=frozenset()):
         async with self.engine.begin() as db:
             row = (await db.execute(sa.select(grants).where(
                 grants.c.id == grant_id,
             ).with_for_update())).mappings().one_or_none()
-            if row is None or row["actor_id"] != actor:
+            if (row is None or row["actor_id"] != actor or row["canceled_at"] is not None
+                    or row["user_id"] in protected_ids):
                 raise GrantConflict
             if row["confirmed_at"] is not None:
                 return row
@@ -121,6 +123,19 @@ class ManualGrants:
             return (await db.execute(sa.select(grants).where(
                 grants.c.id == grant_id,
             ))).mappings().one()
+
+    async def cancel(self, actor: int, grant_id: UUID):
+        async with self.engine.begin() as db:
+            row = (await db.execute(sa.select(grants).where(
+                grants.c.id == grant_id,
+            ).with_for_update())).mappings().one_or_none()
+            if row is None or row["actor_id"] != actor or row["confirmed_at"] is not None:
+                raise GrantConflict
+            if row["canceled_at"] is None:
+                await db.execute(grants.update().where(grants.c.id == grant_id).values(
+                    canceled_at=sa.func.clock_timestamp(),
+                ))
+            return row["user_id"]
 
     async def pending(self, user_id: int) -> bool:
         async with self.engine.connect() as db:

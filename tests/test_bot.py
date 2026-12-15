@@ -304,11 +304,20 @@ def test_manual_grant_confirmation_is_actor_bound(database_url):
             first = await service.draft(ADMIN, 123, USER, 1, plan_id, 7)
             repeated = await service.draft(ADMIN, 123, USER, 1, plan_id, 7)
             assert first["id"] == repeated["id"]
+            canceled = await service.draft(ADMIN, 125, USER, 1, plan_id, 7)
+            assert await service.cancel(ADMIN, canceled["id"]) == USER
+            assert await service.cancel(ADMIN, canceled["id"]) == USER
+            with pytest.raises(GrantConflict):
+                await service.confirm(ADMIN, canceled["id"])
             assert not await service.pending(USER)
             with pytest.raises(GrantConflict):
                 await service.confirm(SECOND_USER, first["id"])
+            with pytest.raises(GrantConflict):
+                await service.confirm(ADMIN, first["id"], protected_ids={USER})
             await service.confirm(ADMIN, first["id"])
             await service.confirm(ADMIN, first["id"])
+            with pytest.raises(GrantConflict):
+                await service.cancel(ADMIN, first["id"])
             assert await service.pending(USER)
             second = await service.draft(ADMIN, 124, USER, 1, plan_id, 7)
             with pytest.raises(GrantConflict):

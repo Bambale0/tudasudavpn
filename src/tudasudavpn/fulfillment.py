@@ -138,7 +138,7 @@ class Fulfillment:
             job = db.execute(sa.select(grants).where(
                 grants.c.id == grant_id,
             ).with_for_update()).mappings().one_or_none()
-            if job is None or job["confirmed_at"] is None:
+            if job is None or job["confirmed_at"] is None or job["canceled_at"] is not None:
                 return "waiting_confirmation"
             if job["processed_at"] is not None:
                 return "complete"
