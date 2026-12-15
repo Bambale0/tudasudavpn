@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.config import Settings, can_admin
+from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
 from tudasudavpn.payments import pending_fulfillment
 
 PAGE_SIZE = 8
@@ -43,6 +44,7 @@ USER_MENU = keyboard(
 ADMIN_MENU = keyboard(
     ("Сводка", "admin:overview"),
     ("Управление тарифами", "admin:catalog:0"),
+    ("👥 Пользователи", "admin:users:0"),
     HOME,
 )
 
@@ -81,8 +83,13 @@ def qr_png(config: bytes) -> bytes:
         return data.getvalue()
 
 
-def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = None) -> Router:
+def build_router(
+    settings: Settings, store: BotStore, cipher: Fernet | None = None,
+    control_cipher: Fernet | None = None,
+) -> Router:
     router = Router()
+    def customer_admin() -> CustomerAdmin:
+        return CustomerAdmin(store.engine, control_cipher)
 
     async def show_home(message: Message, user_id: int) -> None:
         await store.register(user_id)
@@ -103,6 +110,85 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
             await message.answer("Доступ запрещён.")
             return
         await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+
+    async def show_customers(message: Message, page: int) -> None:
+        rows = await customer_admin().list_users(page * PAGE_SIZE, PAGE_SIZE + 1)
+        buttons = [
+            (f"{'⛔' if user.blocked else '👤'} {user.id}", f"admin:user:{user.id}")
+            for user in rows[:PAGE_SIZE]
+        ]
+        if page:
+            buttons.append(("Назад", f"admin:users:{page - 1}"))
+        if len(rows) > PAGE_SIZE:
+            buttons.append(("Далее", f"admin:users:{page + 1}"))
+        buttons.append(ADMIN_HOME)
+        await message.answer(
+            "Пользователи\nПоиск: /user Telegram_ID" if rows else
+            "На странице нет пользователей.\nПоиск: /user Telegram_ID",
+            reply_markup=keyboard(*buttons),
+        )
+
+    async def show_customer(message: Message, user_id: int) -> None:
+        card = await customer_admin().card(user_id)
+        if card is None:
+            await message.answer("Пользователь не найден.",
+                                 reply_markup=keyboard(("Пользователи", "admin:users:0")))
+            return
+        user = card.customer
+        lines = [
+            f"Пользователь {user.id}",
+            f"Регистрация: {user.registered_at.astimezone(timezone.utc):%d.%m.%Y %H:%M} UTC",
+            "Доступ: заблокирован" if user.blocked else "Доступ: не заблокирован",
+        ]
+        if card.expires_at:
+            status = "отозвана" if card.revoked else "до"
+            lines.append(f"Подписка: {card.plan_name} · {status} {card.expires_at:%d.%m.%Y}")
+        else:
+            lines.append("Подписки нет.")
+        lines.append("Ключ: назначен" if card.assigned else "Ключ: не назначен")
+        if card.pending_revocation:
+            lines.append("Отзыв ключа ожидает подтверждения VPN-сервера.")
+        lines.append(f"Заказов в обработке/на проверке: {card.pending_fulfillment}")
+        lines.append("\nПоследние заказы:")
+        for order in card.recent_orders:
+            amount = order.amount_kopecks
+            statuses = {"paid": "оплачен", "pending": "ожидает оплаты",
+                        "creating": "создаётся", "canceled": "отменён", "review": "проверка"}
+            lines.append(
+                f"{order.plan_name} · {amount // 100}.{amount % 100:02d} ₽ · "
+                f"{statuses.get(order.status, order.status)}"
+            )
+        if not card.recent_orders:
+            lines.append("Нет заказов.")
+        action = "unblock" if user.blocked else "block"
+        buttons = [
+            ("Разблокировать" if user.blocked else "Заблокировать",
+             f"admin:access:{user.id}:{user.access_revision}:{action}"),
+        ]
+        if card.assigned or (card.expires_at and not card.revoked):
+            buttons.append((
+                "Отозвать ключ", f"admin:access:{user.id}:{user.access_revision}:revoke",
+            ))
+        buttons.extend([("Пользователи", "admin:users:0"), ADMIN_HOME])
+        await message.answer("\n".join(lines), reply_markup=keyboard(*buttons))
+
+    @router.message(Command("user"))
+    async def find_user(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            _, raw = (message.text or "").split(maxsplit=1)
+            user_id = positive_id(raw.strip())
+            if user_id >= 2**52:
+                raise ValueError
+        except ValueError:
+            await message.answer("Введите /user Telegram_ID")
+            return
+        await show_customer(message, user_id)
 
     async def show_plans(message: Message, page: int, *, admin: bool) -> None:
         plans = await store.list_plans(page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=admin)
@@ -232,7 +318,9 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
     @router.callback_query(F.data.regexp(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|admin|admin:overview|"
         r"(?:admin:)?catalog:[0-9]{1,9}|admin:new|admin:plan:[0-9]{1,19}|"
-        r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01])\Z",
+        r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01]|"
+        r"admin:users:[0-9]{1,9}|admin:user:[0-9]{1,16}|"
+        r"admin:(?:access|commit):[0-9]{1,16}:[0-9]{1,19}:(?:block|unblock|revoke))\Z",
     ))
     async def navigate(callback: CallbackQuery) -> None:
         message = callback.message
@@ -261,6 +349,39 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
             )
         elif action.startswith(("catalog:", "admin:catalog:")):
             await show_plans(message, int(action.rsplit(":", 1)[1]), admin=admin_action)
+        elif action.startswith("admin:users:"):
+            await show_customers(message, int(action.rsplit(":", 1)[1]))
+        elif action.startswith("admin:user:"):
+            await show_customer(message, int(action.rsplit(":", 1)[1]))
+        elif action.startswith(("admin:access:", "admin:commit:")):
+            _, mode, raw_id, raw_rev, operation = action.split(":")
+            target = int(raw_id)
+            try:
+                revision = positive_id(raw_rev)
+                if target in settings.admin_ids:
+                    raise AccessConflict("Cannot change administrator access")
+                if mode == "access":
+                    card = await customer_admin().card(target)
+                    if card is None or card.customer.access_revision != revision:
+                        raise AccessConflict("Stale card")
+                    labels = {"block": "Заблокировать и отозвать ключ",
+                              "unblock": "Разблокировать без восстановления ключа",
+                              "revoke": "Отозвать ключ"}
+                    await message.answer(
+                        f"{labels[operation]} пользователя {target}?",
+                        reply_markup=keyboard(
+                            ("Подтвердить", f"admin:commit:{target}:{revision}:{operation}"),
+                            ("Отмена", f"admin:user:{target}"),
+                        ),
+                    )
+                else:
+                    await customer_admin().change(user_id, target, revision, operation)
+                    await show_customer(message, target)
+            except (ValueError, AccessConflict):
+                await message.answer(
+                    "Действие недоступно или карточка устарела. Проверьте конфигурацию.",
+                    reply_markup=keyboard(("Открыть карточку", f"admin:user:{target}")),
+                )
         elif action == "admin:new":
             await message.answer(
                 "Новый тариф будет скрыт до публикации.\n"
@@ -330,7 +451,9 @@ async def main() -> None:
     )
     try:
         dispatcher = Dispatcher()
-        dispatcher.include_router(build_router(settings, BotStore(engine), cipher))
+        control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
+        control_cipher = Fernet(control_key) if control_key else None
+        dispatcher.include_router(build_router(settings, BotStore(engine), cipher, control_cipher))
         async with Bot(token=settings.bot_token) as bot:
             await dispatcher.start_polling(
                 bot,

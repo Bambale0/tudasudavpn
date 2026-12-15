@@ -11,6 +11,9 @@ users = sa.Table(
     sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=False),
     sa.Column("registered_at", sa.DateTime(timezone=True), nullable=False,
               server_default=sa.func.now()),
+    sa.Column("blocked", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.Column("access_revision", sa.BigInteger(), nullable=False, server_default="1"),
+    sa.CheckConstraint("access_revision > 0", name="ck_telegram_access_revision"),
     sa.CheckConstraint("id > 0 AND id < 4503599627370496", name="ck_telegram_user_id"),
 )
 plans = sa.Table(
@@ -109,7 +112,11 @@ class Overview:
 
 
 def active_subscription():
-    return subscriptions.c.revoked_at.is_(None) & (subscriptions.c.expires_at > sa.func.now())
+    allowed = sa.exists(sa.select(1).select_from(users).where(
+        users.c.id == subscriptions.c.user_id, users.c.blocked.is_(False),
+    )).correlate(subscriptions)
+    return (subscriptions.c.revoked_at.is_(None)
+            & (subscriptions.c.expires_at > sa.func.now()) & allowed)
 
 
 class BotStore:

@@ -61,3 +61,5 @@ integration tests. See [roadmap](docs/ROADMAP.md).
 See [YooKassa integration](docs/PAYMENTS.md) for the separate web payment backend.
 
 See [test fulfillment](docs/FULFILLMENT.md) for the paid-order worker and node ACK gate.
+
+See [customer administration](docs/CUSTOMERS.md) for user search, orders and access revocation.

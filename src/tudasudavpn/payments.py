@@ -200,8 +200,11 @@ class Billing:
                 if (plan is None or not plan["published"] or not plan["price_kopecks"]
                         or plan["revision"] != revision):
                     raise OrderConflict("Tariff unavailable or changed")
-                if db.scalar(sa.select(users.c.id).where(users.c.id == user_id)) is None:
-                    raise OrderConflict("Unknown customer")
+                customer = db.execute(sa.select(users.c.blocked).where(
+                    users.c.id == user_id,
+                ).with_for_update()).one_or_none()
+                if customer is None or customer.blocked:
+                    raise OrderConflict("Customer unavailable")
                 db.execute(insert(orders).values(
                     id=order_id, user_id=user_id, plan_id=plan_id, plan_revision=revision,
                     plan_name=plan["name"], duration_days=plan["duration_days"],
