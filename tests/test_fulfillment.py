@@ -2,6 +2,7 @@ import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from time import perf_counter
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -587,3 +588,44 @@ def test_explicit_new_grant_waits_for_revocation_ack_and_gets_new_key(stage, old
     with stage.engine.connect() as db:
         assert db.scalar(sa.select(sa.func.count()).select_from(assignments)) == 1
         assert db.scalar(sa.select(sa.func.count()).select_from(orders)) == int(paid)
+
+
+def test_concurrent_release_capacity(stage):
+    """Bounded synthetic contention test, not a throughput claim about live Xray."""
+    user_ids = list(range(1000, 1064))
+    capacity = 32
+    with stage.engine.begin() as db:
+        db.execute(users.insert(), [{"id": user_id} for user_id in user_ids])
+        db.execute(nodes.update().where(nodes.c.id == stage.reg.node_id).values(
+            capacity=capacity,
+        ))
+    order_ids = [stage.pay(user_id) for user_id in user_ids]
+    start = perf_counter()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(stage.worker.process, order_ids))
+    prepare_seconds = perf_counter() - start
+    admitted = [order for order, result in zip(order_ids, results, strict=True)
+                if result == "waiting_ack"]
+    assert len(admitted) == capacity
+    assert results.count("waiting_node_admission") == len(order_ids) - capacity
+    snapshot = stage.ack()
+    assert len(snapshot.credentials) == capacity
+    assert len({key.secret for key in snapshot.credentials}) == capacity
+    start = perf_counter()
+    # Double delivery simulates replays after a lost response.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        complete = list(pool.map(stage.worker.process, admitted * 2))
+    ack_seconds = perf_counter() - start
+    assert complete == ["complete"] * (capacity * 2)
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(assignments)) == capacity
+        assert db.scalar(sa.select(sa.func.count()).select_from(subscriptions)) == capacity
+        assert db.scalar(sa.select(sa.func.count()).select_from(outbox).where(
+            outbox.c.processed_at.is_not(None),
+        )) == capacity
+    assert stage.control.fetch(stage.reg.node_id, stage.reg.token) == snapshot
+    print(
+        f"Release contention: {len(order_ids)} requests, 8 workers, capacity {capacity}; "
+        f"prepare {prepare_seconds:.3f}s, {len(complete)} finalize/replay calls "
+        f"{ack_seconds:.3f}s; no over-allocation"
+    )

@@ -72,3 +72,5 @@ See [guided administration](docs/GUIDED_ADMIN.md) for button-driven tariff,
 customer search and broadcast workflows. Legacy commands remain supported.
 
 Device connection guides (including routers) are listed in [device guides](docs/DEVICES.md).
+
+Release readiness and evidence requirements: [release gates](docs/RELEASE_GATES.md).
