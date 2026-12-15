@@ -1,0 +1,14 @@
+[Unit]
+Description=tuda suda VPN staging database backup
+After=postgresql@16-main.service
+Requires=postgresql@16-main.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/tudasudavpn-stage/backup.sh
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/backups/tudasudavpn-stage
+NoNewPrivileges=yes

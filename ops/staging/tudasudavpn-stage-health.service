@@ -1,0 +1,11 @@
+[Unit]
+Description=tuda suda VPN staging health checks
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/tudasudavpn-stage/health.sh
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
