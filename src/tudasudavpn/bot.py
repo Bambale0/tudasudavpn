@@ -1,6 +1,6 @@
 import asyncio
 import os
-from datetime import timezone
+from datetime import date, timezone
 from io import BytesIO
 from uuid import UUID
 
@@ -23,6 +23,7 @@ from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
 from tudasudavpn.config import Settings, can_admin
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
+from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict
 from tudasudavpn.notices import LABELS, NoticeConflict, Notices
@@ -56,6 +57,7 @@ ADMIN_MENU = keyboard(
     ("Рассылки", "admin:broadcasts"),
     ("Уведомления", "admin:notices"),
     ("Пробный доступ", "admin:trial"),
+    ("Финансы", "admin:finance:day"),
     HOME,
 )
 
@@ -128,6 +130,29 @@ def build_router(
 
     def broadcasts() -> Broadcasts:
         return Broadcasts(store.engine)
+
+    @router.message(Command("expense"))
+    async def record_expense(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            prefix, description = (message.text or "").split("|", 1)
+            _, raw_date, raw_amount = prefix.split()
+            expense_id = await Finance(store.engine).record_expense(
+                actor.id, message.message_id, date.fromisoformat(raw_date),
+                parse_rub(raw_amount), description,
+            )
+        except ValueError:
+            await message.answer("Формат: /expense ГГГГ-ММ-ДД СУММА | Описание расхода")
+            return
+        await message.answer(
+            f"Расход №{expense_id} записан.",
+            reply_markup=keyboard(("Финансы", "admin:finance:day"), ADMIN_HOME),
+        )
 
     @router.message(Command("trial_settings"))
     async def configure_trial(message: Message) -> None:
@@ -567,6 +592,7 @@ def build_router(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|news|news:on|news:off|"
         r"admin|admin:overview|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
         r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired))?|"
+        r"admin:finance(?:csv)?:(?:day|week|month)|"
         r"(?:admin:)?catalog:[0-9]{1,9}|admin:new|admin:plan:[0-9]{1,19}|"
         r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01]|"
         r"admin:users:[0-9]{1,9}|admin:user:[0-9]{1,16}|"
@@ -592,6 +618,32 @@ def build_router(
             await show_home(message, user_id)
         elif action == "admin":
             await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+        elif action.startswith(("admin:finance:", "admin:financecsv:")):
+            period = action.rsplit(":", 1)[1]
+            report = await Finance(store.engine).report(period)
+            if action.startswith("admin:financecsv:"):
+                await message.answer_document(
+                    BufferedInputFile(report.csv_bytes(), filename=f"finance-{period}.csv"),
+                    protect_content=True,
+                )
+                return
+            await message.answer(
+                f"Финансы тестового контура · {PERIOD_LABELS[period]}\n"
+                f"С {report.start:%d.%m.%Y %H:%M} по {report.end:%d.%m.%Y %H:%M} UTC\n\n"
+                f"Оплаты: {signed_rub(report.gross)} ₽ ({report.payments})\n"
+                f"Возвраты: {signed_rub(report.refunds)} ₽\n"
+                f"Учтённые расходы: {signed_rub(report.expenses)} ₽\n"
+                f"Остаток после возвратов и учтённых расходов: "
+                f"{signed_rub(report.operating_balance)} ₽\n\n"
+                f"Оплатили из новых пользователей: {report.converted} из {report.registrations}\n"
+                f"Повторно купили из покупателей прошлого периода: "
+                f"{report.returning_buyers} из {report.prior_buyers}\n\n"
+                "/expense ГГГГ-ММ-ДД СУММА | Описание",
+                reply_markup=keyboard(
+                    *((label, f"admin:finance:{key}") for key, label in PERIOD_LABELS.items()),
+                    ("Экспорт CSV", f"admin:financecsv:{period}"), ADMIN_HOME,
+                ),
+            )
         elif action == "trial":
             try:
                 result = await Trials(store.engine).request(user_id)
