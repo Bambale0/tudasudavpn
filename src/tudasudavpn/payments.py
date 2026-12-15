@@ -23,6 +23,7 @@ orders = sa.Table(
     "payment_orders", metadata,
     sa.Column("id", sa.Uuid(), primary_key=True),
     sa.Column("user_id", sa.ForeignKey(users.c.id), nullable=False),
+    sa.Column("access_epoch", sa.BigInteger(), nullable=False, server_default="1"),
     sa.Column("plan_id", sa.ForeignKey(plans.c.id), nullable=False),
     sa.Column("plan_revision", sa.BigInteger(), nullable=False),
     sa.Column("plan_name", sa.String(100), nullable=False),
@@ -42,6 +43,7 @@ orders = sa.Table(
     sa.Column("next_check", sa.DateTime(timezone=True), nullable=False,
               server_default=sa.func.now()),
     sa.Column("paid_at", sa.DateTime(timezone=True)),
+    sa.CheckConstraint("access_epoch >= 0", name="ck_order_access_epoch"),
     sa.CheckConstraint("currency = 'RUB'", name="ck_order_currency"),
     sa.CheckConstraint("amount_kopecks > 0 AND duration_days > 0", name="ck_order_terms"),
     sa.CheckConstraint(
@@ -256,7 +258,7 @@ class Billing:
                 if (plan is None or not plan["published"] or not plan["price_kopecks"]
                         or plan["revision"] != revision):
                     raise OrderConflict("Tariff unavailable or changed")
-                customer = db.execute(sa.select(users.c.blocked).where(
+                customer = db.execute(sa.select(users.c.blocked, users.c.access_epoch).where(
                     users.c.id == user_id,
                 ).with_for_update()).one_or_none()
                 if customer is None or customer.blocked:
@@ -266,6 +268,7 @@ class Billing:
                 )
                 db.execute(insert(orders).values(
                     id=order_id, user_id=user_id, plan_id=plan_id, plan_revision=revision,
+                    access_epoch=customer.access_epoch,
                     plan_name=plan["name"], duration_days=plan["duration_days"] + bonus_days,
                     amount_kopecks=plan["price_kopecks"] - discount, return_url=return_url,
                     promo_code=promo_code, discount_kopecks=discount, promo_bonus_days=bonus_days,

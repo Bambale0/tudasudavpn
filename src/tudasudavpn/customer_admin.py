@@ -170,6 +170,8 @@ class CustomerAdmin:
                 ), encrypted_config=None))
         new_revision = revision + 1
         values = {"access_revision": new_revision}
+        if action in {"block", "revoke"}:
+            values["access_epoch"] = users.c.access_epoch + 1
         if action != "revoke":
             values["blocked"] = action == "block"
         db.execute(users.update().where(users.c.id == user_id).values(**values))
