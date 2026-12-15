@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import create_engine
 
 from tudasudavpn.control_store import ControlStore, RevisionConflict, Unauthorized
+from tudasudavpn.node_metrics import NodeMetrics
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -56,6 +57,14 @@ def create_app(store: ControlStore) -> FastAPI:
             raise HTTPException(401, "Unauthorized") from None
         except RevisionConflict:
             raise HTTPException(409, "Unknown revision") from None
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+    @app.post("/v1/nodes/{node_id}/metrics", status_code=204, response_class=Response)
+    def metrics(node_id: UUID, body: NodeMetrics, token: Annotated[str, Depends(token_of)]):
+        try:
+            store.record_metrics(node_id, token, body)
+        except Unauthorized:
+            raise HTTPException(401, "Unauthorized") from None
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     return app

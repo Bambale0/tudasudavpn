@@ -30,7 +30,7 @@ from tudasudavpn.content import LABELS as CONTENT_LABELS
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
 from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
-from tudasudavpn.node_admin import NodeAdmin, NodeConflict
+from tudasudavpn.node_admin import NodeAdmin, NodeConflict, metrics_text
 from tudasudavpn.notices import LABELS, NoticeConflict, Notices
 from tudasudavpn.payments import pending_fulfillment
 from tudasudavpn.promotions import PromoTerms, Promotions
@@ -561,12 +561,14 @@ def build_router(
             f"Контур: {'тестовый' if card.test else 'не тестовый'}\n"
             f"Режим: {mode}\nНазначений: {card.assigned}\n"
             f"Неистёкших ключей в конфигурации: {active}\nВместимость: {capacity}\n"
-            f"Версия узла: {card.applied}/{card.desired}\n"
+            f"Версия узла: {card.applied}/{card.desired}\n\n"
+            f"{metrics_text(card, node_freshness)}\n\n"
             f"Настройки: /node_edit {card.id.hex} {card.revision} Вместимость | Название\n"
             "Вместимость — число ключей, не число подключений. '-' снимает лимит.",
             reply_markup=keyboard(
                 ("Возобновить приём" if card.maintenance else "Режим обслуживания",
                  f"admin:nm:{card.id.hex}:{card.revision:x}"),
+                ("Обновить показатели", f"admin:node:{card.id.hex}"),
                 ("Серверы", "admin:nodes:0"), ADMIN_HOME,
             ),
         )

@@ -110,3 +110,35 @@ def test_expiry_change_creates_revision(store):
     assert store.publish(reg.node_id, 1, (extended,)) == 2
     snapshot = store.fetch(reg.node_id, reg.token)
     assert snapshot.credentials == (extended,)
+
+
+def test_metrics_scope_validation_and_token_rotation(store):
+    reg, other = store.register(), store.register()
+    client = TestClient(create_app(store))
+    path = f"/v1/nodes/{reg.node_id}/metrics"
+    sample = {"sync_ok": False, "cpu_basis_points": 5000,
+              "ram_total": 1024, "ram_available": 256}
+    assert client.post(path, headers=auth(other.token), json=sample).status_code == 401
+    assert client.post(path, json=sample).status_code == 401
+    for invalid in (
+        {**sample, "cpu_basis_points": 10001}, {**sample, "ram_available": 2048},
+        {**sample, "sync_ok": 1}, {**sample, "unexpected": "field"},
+        {**sample, "rx_bytes": 1}, {**sample, "disk_total": 1024},
+    ):
+        assert client.post(path, headers=auth(reg.token), json=invalid).status_code == 422
+    response = client.post(path, headers=auth(reg.token), json=sample)
+    assert response.status_code == 204 and response.headers["cache-control"] == "no-store"
+    with store.engine.connect() as db:
+        row = db.execute(sa.select(nodes).where(nodes.c.id == reg.node_id)).mappings().one()
+        assert row["metrics"]["cpu_basis_points"] == 5000
+        assert row["metrics_received_at"] is not None
+        assert row["last_seen"] is None and row["last_ack_at"] is None
+        assert row["applied_revision"] == 0
+    fresh = store.rotate_token(reg.node_id)
+    with store.engine.connect() as db:
+        row = db.execute(sa.select(nodes).where(nodes.c.id == reg.node_id)).mappings().one()
+        assert row["metrics"] is None and row["metrics_received_at"] is None
+    assert client.post(path, headers=auth(reg.token), json=sample).status_code == 401
+    assert client.post(path, headers=auth(fresh.token), json=sample).status_code == 204
+    store.revoke_token(reg.node_id)
+    assert client.post(path, headers=auth(fresh.token), json=sample).status_code == 401

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tudasudavpn.control_store import ControlStore, nodes, settings_events
 from tudasudavpn.fulfillment import assignments
+from tudasudavpn.node_metrics import NodeMetrics
 
 
 class NodeConflict(Exception):
@@ -31,6 +32,8 @@ class NodeCard:
     last_ack_at: datetime | None
     assigned: int
     active_keys: int | None = None
+    metrics: NodeMetrics | None = None
+    metrics_received_at: datetime | None = None
 
     def health(self, freshness: int = 120, *, now: datetime | None = None) -> str:
         cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=freshness)
@@ -43,6 +46,52 @@ class NodeCard:
         if self.applied != self.desired or self.last_ack_at is None or self.last_ack_at < cutoff:
             return "sync_pending"
         return "synced"
+
+
+def metrics_text(card: NodeCard, freshness: int, *, now: datetime | None = None) -> str:
+    sample, received = card.metrics, card.metrics_received_at
+    if not card.authorized or sample is None or received is None:
+        return "Метрики узла: недоступны"
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=freshness)
+    received = received.astimezone(timezone.utc)
+    if received < cutoff:
+        return f"Метрики устарели · {received:%d.%m %H:%M:%S} UTC"
+
+    def quantity(value: int) -> str:
+        for unit, divisor in (("ТиБ", 2**40), ("ГиБ", 2**30), ("МиБ", 2**20), ("КиБ", 2**10)):
+            if value >= divisor:
+                return f"{value / divisor:.1f} {unit}"
+        return f"{value} Б"
+
+    def usage(total: int | None, free: int | None) -> str:
+        if total is None or free is None:
+            return "недоступно"
+        used = total - free
+        return f"{quantity(used)} / {quantity(total)} ({used / total:.0%})"
+
+    cpu = ("недоступно" if sample.cpu_basis_points is None
+           else f"{sample.cpu_basis_points / 100:.1f}%")
+    lines = [
+        f"Метрики · {received:%d.%m %H:%M:%S} UTC",
+        f"Последний цикл агента: {'успешен' if sample.sync_ok else 'ошибка'}",
+        f"CPU: {cpu}",
+        f"RAM (оценка): {usage(sample.ram_total, sample.ram_available)}",
+        f"Диск (занято): {usage(sample.disk_total, sample.disk_free)}",
+    ]
+    if sample.rx_bytes is not None:
+        lines.append(
+            f"Интерфейс RX/TX: {quantity(sample.rx_bytes)} / {quantity(sample.tx_bytes)}"
+        )
+        if sample.rx_bytes_per_second is not None:
+            lines.append(
+                f"Скорость RX/TX: {quantity(sample.rx_bytes_per_second)}/с / "
+                f"{quantity(sample.tx_bytes_per_second)}/с"
+            )
+        else:
+            lines.append("Скорость RX/TX: ожидает второго замера")
+    else:
+        lines.append("Сетевой интерфейс: нет данных")
+    return "\n".join(lines)
 
 
 def summary_query():
@@ -83,7 +132,11 @@ class NodeAdmin:
                     active = sum(c.expires_at > now.timestamp() for c in credentials)
                 except (InvalidToken, ValueError, KeyError):
                     pass
-            return NodeCard(*row, active)
+            latest = (await db.execute(sa.select(
+                nodes.c.metrics, nodes.c.metrics_received_at,
+            ).where(nodes.c.id == node_id))).one()
+            sample = NodeMetrics.model_validate(latest.metrics) if latest.metrics else None
+            return NodeCard(*row, active, sample, latest.metrics_received_at)
 
     async def edit(
         self, actor: int, node_id: UUID, revision: int, label: str, capacity: int | None,
