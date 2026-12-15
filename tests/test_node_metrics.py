@@ -2,7 +2,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tudasudavpn.node_agent import cycle
+from tudasudavpn.node_agent import configure_collector, cycle
 from tudasudavpn.node_metrics import MetricsCollector, NodeMetrics
 
 
@@ -67,3 +67,10 @@ def test_cycle_keeps_sync_and_telemetry_independent():
     cycle(control, state, backend, collector)
     collector.sample.assert_called_once_with(False)
     assert control.ack.call_count == 1
+
+
+def test_invalid_optional_interface_does_not_disable_agent(tmp_path):
+    assert configure_collector(tmp_path, False, "invalid interface") is None
+    collector = configure_collector(tmp_path, True, "invalid interface")
+    assert collector is not None and collector.interface is None
+    assert configure_collector(tmp_path, True, "eth0").interface == "eth0"

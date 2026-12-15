@@ -49,3 +49,6 @@ client addresses or credentials are collected. No persistent history,
 connected-session counts, user traffic attribution, external latency probe
 or paging rules are implemented. Verify with a real staging sample before
 production activation.
+
+An invalid optional interface configuration is logged and disables only
+network counters, not the agent or remaining resource metrics.

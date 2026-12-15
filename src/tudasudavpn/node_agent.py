@@ -97,6 +97,19 @@ def cycle(control, state, backend, collector: MetricsCollector | None = None) ->
             log.warning("node_metrics_failed")
 
 
+def configure_collector(
+    disk_path: Path, enabled: bool, interface: str | None,
+) -> MetricsCollector | None:
+    if not enabled:
+        return None
+    try:
+        return MetricsCollector(disk_path, interface)
+    except ValueError:
+        # A bad optional interface must not disable VPN synchronization.
+        log.warning("node_metrics_interface_invalid")
+        return MetricsCollector(disk_path)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     control = ControlClient(
@@ -107,12 +120,11 @@ def main() -> None:
         os.environ["XRAY_BINARY"], int(os.environ["XRAY_API_PORT"]),
         os.environ["XRAY_INBOUND_TAG"],
     )
-    collector = None
-    if os.environ.get("NODE_METRICS_ENABLED") == "1":
-        collector = MetricsCollector(
-            Path(os.environ["NODE_STATE_PATH"]).parent,
-            os.environ.get("NODE_METRICS_INTERFACE") or None,
-        )
+    collector = configure_collector(
+        Path(os.environ["NODE_STATE_PATH"]).parent,
+        os.environ.get("NODE_METRICS_ENABLED") == "1",
+        os.environ.get("NODE_METRICS_INTERFACE") or None,
+    )
     interval = int(os.environ.get("NODE_POLL_SECONDS", "15"))
     if not 1 <= interval <= 3600:
         raise ValueError("Invalid polling interval")

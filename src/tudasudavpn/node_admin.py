@@ -53,6 +53,7 @@ def metrics_text(card: NodeCard, freshness: int, *, now: datetime | None = None)
     if not card.authorized or sample is None or received is None:
         return "Метрики узла: недоступны"
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=freshness)
+    received = received.astimezone(timezone.utc)
     if received < cutoff:
         return f"Метрики устарели · {received:%d.%m %H:%M:%S} UTC"
 
