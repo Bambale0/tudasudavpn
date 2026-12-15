@@ -12,7 +12,7 @@ from tudasudavpn.bot_store import metadata as bot_metadata
 from tudasudavpn.control_store import ControlStore, nodes, settings_events
 from tudasudavpn.control_store import metadata as node_metadata
 from tudasudavpn.fulfillment import metadata as assignment_metadata
-from tudasudavpn.node_admin import NodeAdmin, NodeConflict
+from tudasudavpn.node_admin import NodeAdmin, NodeConflict, metrics_text
 from tudasudavpn.vpn import Credential
 
 
@@ -70,6 +70,19 @@ def test_node_settings_audit_health_and_active_capacity():
                 assert events[0]["after"] == {"label": "Test", "capacity": 1}
                 assert events[1]["after"] == {"maintenance": True}
             assert (await admin.card(node_id)).health() == "synced"
+            async with isolated.begin() as db:
+                await db.execute(nodes.update().where(nodes.c.id == node_id).values(
+                    metrics={"sync_ok": True, "cpu_basis_points": 4230,
+                             "ram_total": 1024, "ram_available": 256},
+                    metrics_received_at=sa.func.clock_timestamp(),
+                ))
+            card = await admin.card(node_id)
+            display = metrics_text(card, 120)
+            assert "CPU: 42.3%" in display and "RAM (оценка): 768 Б" in display
+            assert "Сетевой интерфейс: нет данных" in display
+            assert "устарели" in metrics_text(
+                card, 120, now=card.metrics_received_at + timedelta(seconds=121),
+            )
         finally:
             try:
                 async with engine.begin() as db:

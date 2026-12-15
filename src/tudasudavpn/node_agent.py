@@ -10,6 +10,7 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from tudasudavpn.node_metrics import MetricsCollector, NodeMetrics
 from tudasudavpn.node_state import NodeState
 from tudasudavpn.vpn import Credential, NodeBackend, NodeError
 from tudasudavpn.xray import XrayBackend
@@ -52,6 +53,11 @@ class ControlClient:
     def ack(self, revision: int) -> None:
         self.client.post(f"{self.path}/ack", json={"revision": revision}).raise_for_status()
 
+    def report(self, sample: NodeMetrics) -> None:
+        self.client.post(
+            f"{self.path}/metrics", json=sample.model_dump(mode="json"), timeout=3,
+        ).raise_for_status()
+
 
 def tick(control: ControlClient, state: NodeState, backend: NodeBackend) -> None:
     try:
@@ -76,6 +82,21 @@ def tick(control: ControlClient, state: NodeState, backend: NodeBackend) -> None
     control.ack(revision)
 
 
+def cycle(control, state, backend, collector: MetricsCollector | None = None) -> None:
+    sync_ok = False
+    try:
+        tick(control, state, backend)
+        sync_ok = True
+    except Exception:
+        # Exceptions and response bodies can contain credentials. Never print them.
+        log.warning("node_sync_failed")
+    if collector is not None:
+        try:
+            control.report(collector.sample(sync_ok))
+        except Exception:
+            log.warning("node_metrics_failed")
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     control = ControlClient(
@@ -86,16 +107,18 @@ def main() -> None:
         os.environ["XRAY_BINARY"], int(os.environ["XRAY_API_PORT"]),
         os.environ["XRAY_INBOUND_TAG"],
     )
+    collector = None
+    if os.environ.get("NODE_METRICS_ENABLED") == "1":
+        collector = MetricsCollector(
+            Path(os.environ["NODE_STATE_PATH"]).parent,
+            os.environ.get("NODE_METRICS_INTERFACE") or None,
+        )
     interval = int(os.environ.get("NODE_POLL_SECONDS", "15"))
     if not 1 <= interval <= 3600:
         raise ValueError("Invalid polling interval")
     try:
         while True:
-            try:
-                tick(control, state, backend)
-            except Exception:
-                # Exceptions and response bodies can contain credentials. Never print them.
-                log.warning("Node synchronization failed; will retry")
+            cycle(control, state, backend, collector)
             time.sleep(interval)
     finally:
         control.client.close()

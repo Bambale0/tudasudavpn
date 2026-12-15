@@ -12,6 +12,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, Engine
 
+from tudasudavpn.node_metrics import NodeMetrics
 from tudasudavpn.vpn import Credential
 
 metadata = sa.MetaData()
@@ -24,12 +25,17 @@ nodes = sa.Table(
     sa.Column("snapshot", sa.LargeBinary()),
     sa.Column("last_seen", sa.DateTime(timezone=True)),
     sa.Column("last_ack_at", sa.DateTime(timezone=True)),
+    sa.Column("metrics", JSONB()),
+    sa.Column("metrics_received_at", sa.DateTime(timezone=True)),
     sa.Column("test_fulfillment", sa.Boolean(), nullable=False, server_default=sa.false()),
     sa.Column("label", sa.String(80)),
     sa.Column("capacity", sa.Integer()),
     sa.Column("maintenance", sa.Boolean(), nullable=False, server_default=sa.false()),
     sa.Column("admin_revision", sa.BigInteger(), nullable=False, server_default="1"),
     sa.CheckConstraint("capacity > 0", name="ck_node_capacity"),
+    sa.CheckConstraint(
+        "(metrics IS NULL) = (metrics_received_at IS NULL)", name="ck_node_metrics_pair",
+    ),
     sa.CheckConstraint("admin_revision > 0", name="ck_node_admin_revision"),
     sa.CheckConstraint("desired_revision >= 0", name="ck_node_desired"),
     sa.CheckConstraint(
@@ -129,7 +135,7 @@ class ControlStore:
             if row is None:
                 raise KeyError("Unknown node")
             db.execute(nodes.update().where(nodes.c.id == node_id).values(
-                token_digest=digest(reg.token),
+                token_digest=digest(reg.token), metrics=sa.null(), metrics_received_at=None,
             ))
             self._audit(db, node_id, "rotate_token", row["desired_revision"])
         return reg
@@ -140,7 +146,9 @@ class ControlStore:
             if row is None:
                 raise KeyError("Unknown node")
             if row["token_digest"] is not None:
-                db.execute(nodes.update().where(nodes.c.id == node_id).values(token_digest=None))
+                db.execute(nodes.update().where(nodes.c.id == node_id).values(
+                    token_digest=None, metrics=sa.null(), metrics_received_at=None,
+                ))
                 self._audit(db, node_id, "revoke_token", row["desired_revision"])
 
     def locked_snapshot(self, db: Connection, node_id: UUID):
@@ -203,6 +211,15 @@ class ControlStore:
             if row["snapshot"] is None:
                 return None
             return self._decode(node_id, row["desired_revision"], row["snapshot"])
+
+    def record_metrics(self, node_id: UUID, token: str, sample: NodeMetrics) -> None:
+        with self.engine.begin() as db:
+            self._authenticate(db, node_id, token)
+            # Receiving telemetry is not an acknowledgment or a desired-state heartbeat.
+            db.execute(nodes.update().where(nodes.c.id == node_id).values(
+                metrics=sample.model_dump(mode="json"),
+                metrics_received_at=sa.func.clock_timestamp(),
+            ))
 
     def acknowledge(self, node_id: UUID, token: str, revision: int) -> None:
         with self.engine.begin() as db:
