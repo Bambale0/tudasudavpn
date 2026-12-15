@@ -97,6 +97,11 @@ def test_admin_checks_every_entry_point():
             assert denied.text == "Доступ запрещён."
             denied, = await client.send("/trial_settings 1 on 1 7")
             assert denied.text == "Доступ запрещён."
+            for action in ("vpn:admin:finance:day", "vpn:admin:financecsv:day"):
+                denied, = await client.send(action)
+                assert denied.show_alert
+            denied, = await client.send("/expense 2026-04-15 100 | Test")
+            assert denied.text == "Доступ запрещён."
             denied, = await client.send(f"vpn:admin:grantok:{uuid4().hex}")
             assert denied.show_alert
             for action in ("vpn:admin:nodes:0", f"vpn:admin:node:{uuid4().hex}",
