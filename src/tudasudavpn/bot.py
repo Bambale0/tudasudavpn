@@ -6,12 +6,14 @@ from uuid import UUID
 
 import qrcode
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     Message,
 )
 from cryptography.fernet import Fernet, InvalidToken
@@ -22,6 +24,8 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
 from tudasudavpn.config import Settings, can_admin
+from tudasudavpn.content import INSTRUCTIONS, WELCOME, Content, ContentConflict, value_or
+from tudasudavpn.content import LABELS as CONTENT_LABELS
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
 from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
@@ -60,6 +64,7 @@ ADMIN_MENU = keyboard(
     ("Пробный доступ", "admin:trial"),
     ("Финансы", "admin:finance:day"),
     ("Обращения", "admin:tickets:0"),
+    ("Редактор бота", "admin:content"),
     HOME,
 )
 
@@ -109,10 +114,31 @@ def build_router(
 
     async def show_home(message: Message, user_id: int) -> None:
         await store.register(user_id)
+        content = await Content(store.engine).read(*CONTENT_LABELS)
         rule = await Trials(store.engine).rule()
-        buttons = USER_BUTTONS + ((("Пробный доступ", "trial"),)
-                                  if rule is not None and rule["enabled"] else ())
-        await message.answer("tuda suda VPN", reply_markup=keyboard(*buttons))
+        buttons = [
+            (value_or(content, f'{action.split(":", 1)[0]}_button', label), action)
+            for label, action in USER_BUTTONS
+        ]
+        if rule is not None and rule["enabled"]:
+            buttons.append(("Пробный доступ", "trial"))
+        if value_or(content, "faq"):
+            buttons.append((value_or(content, "faq_button", "Частые вопросы"), "faq"))
+        text = value_or(content, "welcome", WELCOME)
+        markup = keyboard(*buttons)
+        if photo := value_or(content, "photo"):
+            try:
+                await message.answer_photo(
+                    photo, caption=text, reply_markup=markup, parse_mode=None,
+                )
+                return
+            except TelegramBadRequest:
+                # Bot-specific file IDs can become unavailable if the bot changes.
+                pass
+        await message.answer(
+            text, reply_markup=markup, parse_mode=None,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
 
     @router.message(CommandStart())
     async def start(message: Message) -> None:
@@ -132,6 +158,39 @@ def build_router(
 
     def broadcasts() -> Broadcasts:
         return Broadcasts(store.engine)
+
+    @router.message(Command("content_edit", "content_reset", "content_photo"))
+    async def edit_content(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        raw = message.text or message.caption or ""
+        command = raw.split(maxsplit=1)[0].split("@", 1)[0]
+        try:
+            if command == "/content_photo":
+                _, version = raw.split()
+                if not message.photo:
+                    raise ValueError
+                key, value = "photo", message.photo[-1].file_id
+            elif command == "/content_reset":
+                _, key, version = raw.split()
+                value = None
+            else:
+                header, value = raw.split("|", 1)
+                _, key, version = header.split()
+            await Content(store.engine).set(
+                actor.id, key, 0 if version == "0" else positive_id(version), value,
+                photo=command == "/content_photo",
+            )
+        except (ContentConflict, ValueError):
+            await message.answer("Изменение не сохранено. Проверьте текст и версию карточки.")
+            return
+        await message.answer("Содержимое обновлено.", reply_markup=keyboard(
+            ("Редактор бота", "admin:content"), ADMIN_HOME,
+        ))
 
     async def show_tickets(message: Message, user_id: int, offset: int, *, admin: bool) -> None:
         rows = await Support(store.engine).list_tickets(
@@ -674,10 +733,11 @@ def build_router(
             )
 
     @router.callback_query(F.data.regexp(
-        r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|news|news:on|news:off|"
+        r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|news|news:on|news:off|"
         r"admin|admin:overview|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
         r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired))?|"
         r"admin:finance(?:csv)?:(?:day|week|month)|"
+        r"admin:content(?::[a-z_]{1,24})?|"
         r"(?:admin:)?tickets:[0-9]{1,9}|"
         r"(?:admin:)?ticket:[0-9]{1,19}:[0-9]{1,9}|"
         r"(?:admin:)?tclose:[0-9]{1,19}:[0-9]{1,19}|"
@@ -706,6 +766,30 @@ def build_router(
             await show_home(message, user_id)
         elif action == "admin":
             await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+        elif action == "admin:content":
+            await message.answer("Редактор бота", reply_markup=keyboard(
+                *((label, f"admin:content:{key}") for key, label in CONTENT_LABELS.items()),
+                ADMIN_HOME,
+            ))
+        elif action.startswith("admin:content:"):
+            key = action.rsplit(":", 1)[1]
+            if key not in CONTENT_LABELS:
+                await message.answer("Элемент редактора недоступен.")
+                return
+            rows = await Content(store.engine).read(key)
+            revision = (rows.get(key) or {}).get("revision", 0)
+            if key == "photo":
+                current = "Фото задано." if value_or(rows, key) else "Фото пока не задано."
+                edit = f"Отправьте фото с подписью /content_photo {revision}"
+            else:
+                current = value_or(rows, key, "Пользовательское значение не задано.")
+                edit = f"/content_edit {key} {revision} | Новый текст"
+            await message.answer(
+                f"{CONTENT_LABELS[key]}\n\n{current}\n\n{edit}\n"
+                f"/content_reset {key} {revision}",
+                reply_markup=keyboard(("Редактор бота", "admin:content"), ADMIN_HOME),
+                parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
         elif action.startswith(("tickets:", "admin:tickets:")):
             await show_tickets(message, user_id, int(action.rsplit(":", 1)[1]), admin=admin_action)
         elif action.startswith(("ticket:", "admin:ticket:", "tclose:", "admin:tclose:")):
@@ -988,13 +1072,13 @@ def build_router(
             contact = await store.support_contact()
             await message.answer(contact or "Поддержка доступна через обращения.",
                                  reply_markup=keyboard(("Мои обращения", "tickets:0"), HOME))
-        elif action == "instructions":
+        elif action in {"instructions", "faq"}:
+            rows = await Content(store.engine).read(action)
             await message.answer(
-                "Установите клиент с поддержкой VLESS на телефон или компьютер. "
-                "В разделе «Моя подписка» скачайте конфигурацию и импортируйте ссылку "
-                "из файла в клиент. Если клиент умеет сканировать QR, откройте код "
-                "на другом устройстве и отсканируйте его. Затем включите соединение.",
+                value_or(rows, action, INSTRUCTIONS if action == "instructions"
+                         else "Частые вопросы пока не добавлены."),
                 reply_markup=keyboard(("Моя подписка", "subscription"), HOME),
+                parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
 
     return router

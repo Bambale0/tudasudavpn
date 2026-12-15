@@ -5,6 +5,7 @@ from sqlalchemy import create_engine, pool
 
 from tudasudavpn.bot_store import metadata as bot_metadata
 from tudasudavpn.broadcasts import campaigns
+from tudasudavpn.content import content_items
 from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.customer_admin import access_events
 from tudasudavpn.finance import expenses
@@ -20,6 +21,7 @@ assert rules.metadata is bot_metadata
 assert trials.metadata is bot_metadata
 assert expenses.metadata is bot_metadata
 assert tickets.metadata is bot_metadata
+assert content_items.metadata is bot_metadata
 metadata = [control_metadata, bot_metadata, fulfillment_metadata]
 
 url = os.environ["DATABASE_URL"]
