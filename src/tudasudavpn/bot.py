@@ -565,11 +565,11 @@ def build_router(
             f"Неистёкших ключей в конфигурации: {active}\nВместимость: {capacity}\n"
             f"Версия узла: {card.applied}/{card.desired}\n\n"
             f"{metrics_text(card, node_freshness)}\n\n"
-            f"Настройки: /node_edit {card.id.hex} {card.revision} Вместимость | Название\n"
-            "Вместимость — число ключей, не число подключений. '-' снимает лимит.",
+            "Вместимость — число ключей, не число подключений.",
             reply_markup=keyboard(
                 ("Возобновить приём" if card.maintenance else "Режим обслуживания",
                  f"admin:nm:{card.id.hex}:{card.revision:x}"),
+                ("Настроить сервер", f"admin:ne:{card.id.hex}:{card.revision:x}"),
                 ("Обновить показатели", f"admin:node:{card.id.hex}"),
                 ("Серверы", "admin:nodes:0"), ADMIN_HOME,
             ),
@@ -606,6 +606,9 @@ def build_router(
         "rub": "Введите цену для сайта в рублях, например 1000 или 1000.50.",
         "user": "Введите числовой Telegram ID пользователя.",
         "body": "Введите текст рассылки (до 3400 символов).",
+        "grant_days": "Введите число дней или «-», чтобы использовать срок тарифа.",
+        "node_label": "Введите название сервера (до 80 символов).",
+        "node_capacity": "Введите максимальное число ключей или «-» для снятия лимита.",
     }
 
     async def ask_input(message: Message, row, prefix: str = ""):
@@ -632,7 +635,10 @@ def build_router(
 
     async def input_preview(message: Message, row):
         data = row["data"]
-        if row["kind"] == "plan_rub":
+        if row["kind"] == "node_edit":
+            capacity = data["node_capacity"] if data["node_capacity"] is not None else "без лимита"
+            summary = f"{data['node_label']}\nВместимость: {capacity}"
+        elif row["kind"] == "plan_rub":
             rub = data["kopecks"]
             summary = f"Цена для сайта: {rub // 100}.{rub % 100:02d} ₽"
         else:
@@ -657,6 +663,13 @@ def build_router(
 
     async def apply_input(db, row):
         data, actor = row["data"], row["actor_id"]
+        if row["kind"] == "node_edit":
+            node_id = UUID(hex=data["node_id"])
+            await node_admin().edit(
+                actor, node_id, data["revision"], data["node_label"],
+                data["node_capacity"], db=db,
+            )
+            return node_id
         if row["kind"] == "plan_rub":
             return await store.set_rub_price(
                 actor, data["plan_id"], data["revision"], data["kopecks"], db=db,
@@ -711,7 +724,33 @@ def build_router(
                 campaign_id = await admin_drafts().finish_reply(row, create_campaign)
                 await show_broadcast(message, actor.id, campaign_id)
                 return
-            if step == "name":
+            if step == "grant_days":
+                days = data["default_days"] if raw == "-" else positive_id(raw)
+                if days > 2147483647:
+                    raise ValueError
+
+                async def create_grant(db, current):
+                    terms = current["data"]
+                    if terms["target"] in settings.admin_ids:
+                        raise GrantConflict
+                    return await ManualGrants(store.engine).draft(
+                        actor.id, message.message_id, terms["target"], terms["revision"],
+                        terms["plan_id"], days, db=db, plan_revision=terms["plan_revision"],
+                    )
+
+                request = await admin_drafts().finish_reply(row, create_grant)
+                await grant_preview(message, request)
+                return
+            if step == "node_label":
+                if not 1 <= len(raw) <= 80 or not raw.isprintable():
+                    raise ValueError
+                data["node_label"], next_step = raw, "node_capacity"
+            elif step == "node_capacity":
+                capacity = None if raw == "-" else positive_id(raw)
+                if capacity is not None and capacity > 2147483647:
+                    raise ValueError
+                data["node_capacity"], next_step = capacity, "confirm"
+            elif step == "name":
                 PlanTerms(raw, 1, 1)
                 data["name"], next_step = raw, "days"
             elif step == "days":
@@ -736,7 +775,7 @@ def build_router(
             await message.answer(
                 "Неверное значение. Ответьте ещё раз на исходный запрос или /cancel.",
             )
-        except (DraftConflict, BroadcastConflict):
+        except (DraftConflict, BroadcastConflict, GrantConflict):
             await message.answer("Запрос изменился. Откройте раздел заново.",
                                  reply_markup=ADMIN_MENU)
 
@@ -812,6 +851,35 @@ def build_router(
         buttons.extend([("Пользователи", "admin:users:0"), ADMIN_HOME])
         await message.answer("\n".join(lines), reply_markup=keyboard(*buttons))
 
+    async def grant_plans(message: Message, row, page: int):
+        plans = await store.list_plans(page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=True)
+        token = row["id"].hex
+        buttons = [
+            (f"{plan.name[:40]} · {plan.duration_days} дн.", f"admin:gs:{token}:{plan.id:x}")
+            for plan in plans[:PAGE_SIZE]
+        ]
+        if page:
+            buttons.append(("Назад", f"admin:gp:{token}:{page - 1}"))
+        if len(plans) > PAGE_SIZE:
+            buttons.append(("Далее", f"admin:gp:{token}:{page + 1}"))
+        buttons.append(("Отмена", f"admin:dcancel:{token}"))
+        await message.answer(
+            f"Выберите тариф для пользователя {row['data']['target']}."
+            if plans else "Нет доступных тарифов на этой странице.",
+            reply_markup=keyboard(*buttons),
+        )
+
+    async def grant_preview(message: Message, request):
+        await message.answer(
+            f"Тестовая ручная выдача: {request['plan_name']}\n"
+            f"Пользователь: {request['user_id']}\nДобавить дней: {request['duration_days']}\n"
+            "Оплата не создаётся. Активация после подтверждения VPN-сервера.",
+            reply_markup=keyboard(
+                ("Подтвердить", f"admin:grantok:{request['id'].hex}"),
+                ("Отмена", f"admin:grantcancel:{request['id'].hex}"),
+            ),
+        )
+
     @router.message(Command("grant"))
     async def draft_grant(message: Message) -> None:
         actor = message.from_user
@@ -835,15 +903,7 @@ def build_router(
             await message.answer("Команда: /grant ID Версия ID_тарифа [Дней]. "
                                  "Откройте актуальную карточку пользователя.")
             return
-        await message.answer(
-            f"Тестовая ручная выдача: {request['plan_name']}\n"
-            f"Пользователь: {target}\nДобавить дней: {request['duration_days']}\n"
-            "Оплата не создаётся. Активация после подтверждения VPN-сервера.",
-            reply_markup=keyboard(
-                ("Подтвердить", f"admin:grantok:{request['id'].hex}"),
-                ("Отмена", f"admin:grantcancel:{request['id'].hex}"),
-            ),
-        )
+        await grant_preview(message, request)
 
     @router.message(Command("user"))
     async def find_user(message: Message) -> None:
@@ -1022,7 +1082,8 @@ def build_router(
         r"admin:(?:access|commit):[0-9]{1,16}:[0-9]{1,19}:(?:block|unblock|revoke)|"
         r"admin:grant:[0-9]{1,16}|admin:grant(?:ok|cancel):[0-9a-f]{32}|"
         r"admin:nodes:[0-9]{1,9}|admin:node:[0-9a-f]{32}|"
-        r"admin:n(?:m|c):[0-9a-f]{32}:[0-9a-f]{1,16})\Z",
+        r"admin:gp:[0-9a-f]{32}:[0-9]{1,9}|admin:gs:[0-9a-f]{32}:[0-9a-f]{1,16}|"
+        r"admin:n(?:m|c|e):[0-9a-f]{32}:[0-9a-f]{1,16})\Z",
     ))
     async def navigate(callback: CallbackQuery) -> None:
         message = callback.message
@@ -1259,6 +1320,19 @@ def build_router(
             await show_nodes(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith("admin:node:"):
             await show_node(message, UUID(hex=action.rsplit(":", 1)[1]))
+        elif action.startswith("admin:ne:"):
+            _, _, raw_id, raw_revision = action.split(":")
+            node_id = UUID(hex=raw_id)
+            revision = int(raw_revision, 16)
+            card = await node_admin().card(node_id)
+            if card is None or card.revision != revision:
+                await message.answer("Настройки изменились. Откройте актуальную карточку.",
+                                     reply_markup=keyboard(("Серверы", "admin:nodes:0")))
+            else:
+                await start_input(message, user_id, "node_edit", "node_label", {
+                    "node_id": raw_id, "revision": revision, "node_label": card.label,
+                    "node_capacity": card.capacity,
+                })
         elif action.startswith(("admin:nm:", "admin:nc:")):
             _, mode, raw_id, raw_revision = action.split(":")
             node_id, revision = UUID(hex=raw_id), int(raw_revision, 16)
@@ -1292,13 +1366,35 @@ def build_router(
                     or target in settings.admin_ids):
                 await message.answer("Ручная выдача недоступна.")
             else:
-                await message.answer(
-                    "Выберите ID тарифа из списка тарифов.\n"
-                    f"/grant {target} {card.customer.access_revision} ID_тарифа [Дней]\n"
-                    "Если срок не указан, используется срок тарифа.",
-                    reply_markup=keyboard(("Тарифы", "admin:catalog:0"),
-                                          ("Карточка", f"admin:user:{target}")),
+                row = await admin_drafts().begin(
+                    user_id, "grant", "select", {
+                        "target": target, "revision": card.customer.access_revision,
+                    },
                 )
+                await grant_plans(message, row, 0)
+        elif action.startswith(("admin:gp:", "admin:gs:")):
+            _, mode, raw_draft, value = action.split(":")
+            try:
+                row = await admin_drafts().read(user_id, UUID(hex=raw_draft), "select")
+                if row is None or row["kind"] != "grant":
+                    raise DraftConflict
+                if mode == "gp":
+                    await grant_plans(message, row, int(value))
+                else:
+                    plan_id = int(value, 16)
+                    if not 1 <= plan_id <= 2**63 - 1:
+                        raise DraftConflict
+                    plan = await store.plan(plan_id)
+                    if plan is None:
+                        raise DraftConflict
+                    data = dict(row["data"])
+                    data.update(plan_id=plan.id, plan_revision=plan.revision,
+                                default_days=plan.duration_days, grant_days=plan.duration_days)
+                    updated = await admin_drafts().advance(row, "grant_days", data)
+                    await ask_input(message, updated, f"{plan.name}\n")
+            except (DraftConflict, ValueError):
+                await message.answer("Запрос устарел. Откройте карточку пользователя.",
+                                     reply_markup=keyboard(("Пользователи", "admin:users:0")))
         elif action.startswith("admin:grantok:"):
             try:
                 request = await ManualGrants(store.engine).confirm(
@@ -1385,12 +1481,15 @@ def build_router(
                 await message.answer("Изменения отменены.", reply_markup=ADMIN_MENU)
             else:
                 try:
-                    plan = await admin_drafts().finish(user_id, draft_id, apply_input)
-                    await show_plan(message, plan)
-                except (DraftConflict, PlanConflict, ValueError):
+                    result = await admin_drafts().finish(user_id, draft_id, apply_input)
+                    if isinstance(result, UUID):
+                        await show_node(message, result)
+                    else:
+                        await show_plan(message, result)
+                except (DraftConflict, PlanConflict, NodeConflict, ValueError):
                     await message.answer(
-                        "Черновик устарел или уже обработан. Откройте актуальный тариф.",
-                        reply_markup=keyboard(("Все тарифы", "admin:catalog:0")),
+                        "Черновик устарел или уже обработан. Откройте актуальную карточку.",
+                        reply_markup=ADMIN_MENU,
                     )
         elif action.startswith(("admin:plan:", "admin:vis:", "admin:apply:")):
             try:

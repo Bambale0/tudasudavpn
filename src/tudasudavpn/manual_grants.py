@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tudasudavpn.bot_store import metadata, plans, users
 
@@ -59,44 +59,53 @@ class ManualGrants:
 
     async def draft(
         self, actor: int, message_id: int, user_id: int, revision: int,
-        plan_id: int, days: int | None = None,
+        plan_id: int, days: int | None = None, *,
+        db: AsyncConnection | None = None, plan_revision: int | None = None,
     ):
         if days is not None and (type(days) is not int or not 1 <= days <= 2147483647):
             raise GrantConflict
         key = f"{actor}:{message_id}"
-        async with self.engine.begin() as db:
-            prior = (await db.execute(sa.select(grants).where(
-                grants.c.request_key == key,
-            ))).mappings().one_or_none()
-            if prior is not None:
-                if (prior["user_id"] != user_id or prior["access_revision"] != revision
-                        or prior["plan_id"] != plan_id
-                        or (days is not None and prior["duration_days"] != days)):
-                    raise GrantConflict
-                return prior
-            customer = (await db.execute(sa.select(users).where(
-                users.c.id == user_id,
-            ))).mappings().one_or_none()
-            plan = (await db.execute(sa.select(plans).where(
-                plans.c.id == plan_id,
-            ))).mappings().one_or_none()
-            if (customer is None or customer["blocked"]
-                    or customer["access_revision"] != revision or plan is None):
+        if db is None:
+            async with self.engine.begin() as connection:
+                return await self.draft(
+                    actor, message_id, user_id, revision, plan_id, days,
+                    db=connection, plan_revision=plan_revision,
+                )
+        prior = (await db.execute(sa.select(grants).where(
+            grants.c.request_key == key,
+        ))).mappings().one_or_none()
+        if prior is not None:
+            if (prior["user_id"] != user_id or prior["access_revision"] != revision
+                    or prior["plan_id"] != plan_id
+                    or (plan_revision is not None and prior["plan_revision"] != plan_revision)
+                    or (days is not None and prior["duration_days"] != days)):
                 raise GrantConflict
-            statement = insert(grants).values(
-                id=uuid4(), request_key=key, actor_id=actor, user_id=user_id,
-                access_revision=revision, plan_id=plan_id, plan_revision=plan["revision"],
-                plan_name=plan["name"], duration_days=days or plan["duration_days"],
-            ).on_conflict_do_nothing(index_elements=[grants.c.request_key])
-            await db.execute(statement)
-            result = (await db.execute(sa.select(grants).where(
-                grants.c.request_key == key,
-            ))).mappings().one()
-            if (result["user_id"] != user_id or result["access_revision"] != revision
-                    or result["plan_id"] != plan_id
-                    or (days is not None and result["duration_days"] != days)):
-                raise GrantConflict
-            return result
+            return prior
+        customer = (await db.execute(sa.select(users).where(
+            users.c.id == user_id,
+        ))).mappings().one_or_none()
+        plan = (await db.execute(sa.select(plans).where(
+            plans.c.id == plan_id,
+        ))).mappings().one_or_none()
+        if (customer is None or customer["blocked"]
+                or customer["access_revision"] != revision or plan is None
+                or (plan_revision is not None and plan["revision"] != plan_revision)):
+            raise GrantConflict
+        statement = insert(grants).values(
+            id=uuid4(), request_key=key, actor_id=actor, user_id=user_id,
+            access_revision=revision, plan_id=plan_id, plan_revision=plan["revision"],
+            plan_name=plan["name"], duration_days=days or plan["duration_days"],
+        ).on_conflict_do_nothing(index_elements=[grants.c.request_key])
+        await db.execute(statement)
+        result = (await db.execute(sa.select(grants).where(
+            grants.c.request_key == key,
+        ))).mappings().one()
+        if (result["user_id"] != user_id or result["access_revision"] != revision
+                or result["plan_id"] != plan_id
+                or (plan_revision is not None and result["plan_revision"] != plan_revision)
+                or (days is not None and result["duration_days"] != days)):
+            raise GrantConflict
+        return result
 
     async def confirm(self, actor: int, grant_id: UUID, *, protected_ids=frozenset()):
         async with self.engine.begin() as db:
