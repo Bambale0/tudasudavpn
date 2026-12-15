@@ -3,7 +3,10 @@ import os
 from alembic import context
 from sqlalchemy import create_engine, pool
 
-from tudasudavpn.control_store import metadata
+from tudasudavpn.bot_store import metadata as bot_metadata
+from tudasudavpn.control_store import metadata as control_metadata
+
+metadata = [control_metadata, bot_metadata]
 
 url = os.environ["DATABASE_URL"]
 if context.is_offline_mode():

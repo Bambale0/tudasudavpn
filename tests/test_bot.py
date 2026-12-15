@@ -1,0 +1,188 @@
+import asyncio
+import os
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+from aiogram import Bot, Dispatcher
+from aiogram.methods import AnswerCallbackQuery, SendDocument, SendMessage, SendPhoto
+from aiogram.types import Update
+from cryptography.fernet import Fernet
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from tudasudavpn.bot import build_router
+from tudasudavpn.bot_store import BotStore, metadata, plans, settings, subscriptions, users
+from tudasudavpn.config import Settings
+
+USER = 123456789012
+ADMIN = USER + 1
+SECOND_USER = USER + 2
+
+
+class Telegram:
+    def __init__(self, bot, dispatcher, api):
+        self.bot = bot
+        self.dispatcher = dispatcher
+        self.api = api
+
+    async def send(self, value, *, user=USER, chat_type="private", chat_id=None):
+        self.api.reset_mock()
+        actor = {"id": user, "is_bot": False, "first_name": "Test"}
+        message = {
+            "message_id": 1,
+            "date": 1700000000,
+            "chat": {
+                "id": chat_id if chat_id is not None else user,
+                "type": chat_type,
+            },
+        }
+        if value.startswith("/"):
+            payload = {"message": {**message, "from": actor, "text": value}}
+        else:
+            payload = {"callback_query": {
+                "id": "test", "from": actor, "chat_instance": "test",
+                "message": message, "data": value,
+            }}
+        await self.dispatcher.feed_update(
+            self.bot, Update.model_validate({"update_id": 1, **payload}),
+        )
+        return [call.args[1] for call in self.api.await_args_list]
+
+
+def telegram(bot, store, cipher=None):
+    dispatcher = Dispatcher()
+    dispatcher.include_router(build_router(Settings("unused", frozenset({ADMIN})), store, cipher))
+    api = AsyncMock(return_value=True)
+    bot.session.make_request = api
+    return Telegram(bot, dispatcher, api)
+
+
+def test_admin_checks_every_entry_point():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(bot, store)
+            assert (await client.send("/admin"))[0].text == "Доступ запрещён."
+            assert await client.send("/admin", user=ADMIN, chat_type="group", chat_id=-1) == []
+            for action in ("vpn:admin", "vpn:admin:overview", "vpn:admin:catalog:0"):
+                for context in (
+                    {},
+                    {"user": ADMIN, "chat_type": "group", "chat_id": -1},
+                    {"user": ADMIN, "chat_id": USER},
+                ):
+                    response, = await client.send(action, **context)
+                    assert isinstance(response, AnswerCallbackQuery)
+                    assert response.show_alert
+            store.overview.assert_not_awaited()
+            store.list_plans.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+@pytest.fixture
+def database_url():
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("PostgreSQL integration database not configured")
+    return url
+
+
+def test_private_menu_with_postgres(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"bot_test_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        cipher = Fernet(Fernet.generate_key())
+        config = b"vless://synthetic@example.invalid"
+        expiry = datetime.now(timezone.utc) + timedelta(days=1)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as connection:
+                await connection.run_sync(metadata.create_all)
+                await connection.execute(plans.insert(), [
+                    {"name": f"Тариф {i}", "price_stars": i + 1, "duration_days": 10,
+                     "published": i < 9}
+                    for i in range(10)
+                ])
+                await connection.execute(
+                    settings.insert().values(name="support_contact", value="@test_support"),
+                )
+            store = BotStore(isolated)
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store, cipher)
+                assert await client.send("/start", chat_type="group", chat_id=-1) == []
+                await asyncio.gather(*(store.register(USER) for _ in range(6)))
+                home, = await client.send("/start")
+                assert isinstance(home, SendMessage)
+                assert [row[0].callback_data for row in home.reply_markup.inline_keyboard] == [
+                    "vpn:catalog:0", "vpn:subscription", "vpn:instructions", "vpn:support",
+                ]
+                await client.send("/start", user=SECOND_USER)
+                _, first = await client.send("vpn:catalog:0")
+                assert "Тариф 0" in first.text and "Тариф 8" not in first.text
+                assert first.reply_markup.inline_keyboard[0][0].callback_data == "vpn:catalog:1"
+                _, second = await client.send("vpn:catalog:1")
+                assert "Тариф 8" in second.text and "Тариф 9" not in second.text
+                _, support = await client.send("vpn:support")
+                assert support.text == "@test_support"
+                _, instructions = await client.send("vpn:instructions")
+                assert "VLESS" in instructions.text
+                _, empty = await client.send("vpn:subscription")
+                assert empty.text == "У вас пока нет подписки."
+
+                async with isolated.begin() as connection:
+                    await connection.execute(subscriptions.insert().values(
+                        user_id=USER, plan_name="Тариф 0", expires_at=expiry,
+                        encrypted_config=cipher.encrypt(config),
+                    ))
+                    user_count = sa.select(sa.func.count()).select_from(users)
+                    assert await connection.scalar(user_count) == 2
+
+                _, subscription = await client.send("vpn:subscription")
+                assert "Активна" in subscription.text
+                _, download = await client.send("vpn:config")
+                assert isinstance(download, SendDocument)
+                assert download.document.data == config and download.protect_content
+                _, photo = await client.send("vpn:qr")
+                assert isinstance(photo, SendPhoto)
+                assert photo.photo.data.startswith(b"\x89PNG") and photo.protect_content
+                _, denied = await client.send("vpn:config", user=SECOND_USER)
+                assert denied.text == "Конфигурация сейчас недоступна."
+                forbidden, = await client.send("vpn:qr", chat_type="group", chat_id=-1)
+                assert forbidden.show_alert
+
+                admin, = await client.send("/admin", user=ADMIN)
+                assert admin.reply_markup.inline_keyboard is not None
+                _, overview = await client.send("vpn:admin:overview", user=ADMIN)
+                assert "Пользователи: 2" in overview.text
+                assert "Опубликованные тарифы: 9" in overview.text
+                assert "Активные подписки: 1" in overview.text
+                _, catalog = await client.send("vpn:admin:catalog:1", user=ADMIN)
+                assert "Тариф 9 · 10 дн. · 10 ⭐ · скрыт" in catalog.text
+
+                for change in (
+                    {"expires_at": expiry - timedelta(days=2)},
+                    {"expires_at": expiry, "revoked_at": datetime.now(timezone.utc)},
+                ):
+                    async with isolated.begin() as connection:
+                        await connection.execute(
+                            subscriptions.update().where(subscriptions.c.user_id == USER)
+                            .values(**change),
+                        )
+                    _, denied = await client.send("vpn:qr")
+                    assert denied.text == "Конфигурация сейчас недоступна."
+                    _, inactive = await client.send("vpn:subscription")
+                    assert "Неактивна" in inactive.text
+                    assert len(inactive.reply_markup.inline_keyboard) == 1
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(sa.schema.DropSchema(schema, cascade=True,
+                                                                 if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
