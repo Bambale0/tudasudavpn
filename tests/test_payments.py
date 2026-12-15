@@ -251,8 +251,8 @@ def test_hosted_checkout_binds_provider_order_to_verified_telegram_user(setup):
         start = client.get("/auth/telegram")
         query = parse_qs(urlsplit(start.headers["location"]).query)
         assert query["code_challenge_method"] == ["S256"]
-        cookie = start.headers["set-cookie"]
-        assert all(flag in cookie for flag in ("Secure", "httponly", "samesite=lax"))
+        cookie = start.headers["set-cookie"].lower()
+        assert all(flag in cookie for flag in ("secure", "httponly", "samesite=lax"))
         claim.update(user=user_id, nonce="invalid" if break_nonce else query["nonce"][0],
                      challenge=query["code_challenge"][0])
         return client.get("/auth/telegram/callback", params={"state": query["state"][0],
