@@ -37,7 +37,7 @@ def test_stale_snapshot_rejected():
     state.save.return_value = False
     with pytest.raises(NodeError):
         tick(control, state, backend)
-    state.apply.assert_not_called()
+    state.apply.assert_called_once_with(backend)
     control.ack.assert_not_called()
 
 
@@ -45,3 +45,15 @@ def test_stale_snapshot_rejected():
 def test_https_origin_only(url):
     with pytest.raises(ValueError):
         ControlClient(url, uuid4(), "test")
+
+
+def test_http_failure_still_checks_local_expiry():
+    control, state, backend = Mock(), Mock(), Mock()
+    response = httpx.Response(503, request=httpx.Request("GET", "https://example.invalid"))
+    control.fetch.side_effect = httpx.HTTPStatusError(
+        "unavailable", request=response.request, response=response,
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        tick(control, state, backend)
+    state.apply.assert_called_once_with(backend)
+    control.ack.assert_not_called()

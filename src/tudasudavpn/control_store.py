@@ -17,7 +17,7 @@ metadata = sa.MetaData()
 nodes = sa.Table(
     "vpn_nodes", metadata,
     sa.Column("id", sa.Uuid(), primary_key=True),
-    sa.Column("token_digest", sa.LargeBinary(32), nullable=False, unique=True),
+    sa.Column("token_digest", sa.LargeBinary(32), nullable=True, unique=True),
     sa.Column("desired_revision", sa.BigInteger(), nullable=False, server_default="0"),
     sa.Column("applied_revision", sa.BigInteger(), nullable=False, server_default="0"),
     sa.Column("snapshot", sa.LargeBinary()),
@@ -91,11 +91,32 @@ class ControlStore:
 
     def _authenticate(self, db: Connection, node_id: UUID, token: str):
         row = self._locked(db, node_id)
-        stored = bytes(row["token_digest"]) if row else bytes(32)
+        stored = bytes(row["token_digest"]) if row and row["token_digest"] else bytes(32)
         valid = hmac.compare_digest(stored, digest(token))
-        if not row or not valid:
+        if not row or row["token_digest"] is None or not valid:
             raise Unauthorized
         return row
+
+    def rotate_token(self, node_id: UUID) -> Registration:
+        reg = Registration(node_id, secrets.token_urlsafe(32))
+        with self.engine.begin() as db:
+            row = self._locked(db, node_id)
+            if row is None:
+                raise KeyError("Unknown node")
+            db.execute(nodes.update().where(nodes.c.id == node_id).values(
+                token_digest=digest(reg.token),
+            ))
+            self._audit(db, node_id, "rotate_token", row["desired_revision"])
+        return reg
+
+    def revoke_token(self, node_id: UUID) -> None:
+        with self.engine.begin() as db:
+            row = self._locked(db, node_id)
+            if row is None:
+                raise KeyError("Unknown node")
+            if row["token_digest"] is not None:
+                db.execute(nodes.update().where(nodes.c.id == node_id).values(token_digest=None))
+                self._audit(db, node_id, "revoke_token", row["desired_revision"])
 
     def publish(
         self, node_id: UUID, expected_revision: int, credentials: tuple[Credential, ...]
@@ -103,7 +124,7 @@ class ControlStore:
         if (len({c.key_id for c in credentials}) != len(credentials)
                 or len({c.secret for c in credentials}) != len(credentials)):
             raise ValueError("Duplicate desired key or credential")
-        desired = sorted((str(c.key_id), str(c.secret)) for c in credentials)
+        desired = sorted((str(c.key_id), str(c.secret), c.expires_at) for c in credentials)
         with self.engine.begin() as db:
             row = self._locked(db, node_id)
             if row is None:
@@ -112,7 +133,10 @@ class ControlStore:
                 raise RevisionConflict
             if row["snapshot"] is not None:
                 old = self._decode(node_id, row["desired_revision"], row["snapshot"])
-                if desired == sorted((str(c.key_id), str(c.secret)) for c in old.credentials):
+                previous = sorted(
+                    (str(c.key_id), str(c.secret), c.expires_at) for c in old.credentials
+                )
+                if desired == previous:
                     return expected_revision
             revision = expected_revision + 1
             payload = json.dumps({
@@ -128,7 +152,9 @@ class ControlStore:
         payload = json.loads(self.cipher.decrypt(bytes(encrypted)))
         if payload["node"] != str(node_id) or payload["revision"] != revision:
             raise ValueError("Snapshot identity mismatch")
-        return Snapshot(revision, tuple(Credential(UUID(k), UUID(s)) for k, s in payload["keys"]))
+        return Snapshot(revision, tuple(
+            Credential(UUID(k), UUID(s), expires) for k, s, expires in payload["keys"]
+        ))
 
     def fetch(self, node_id: UUID, token: str) -> Snapshot | None:
         with self.engine.begin() as db:

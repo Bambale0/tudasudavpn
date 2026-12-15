@@ -19,10 +19,20 @@ Run python -m tudasudavpn.node_agent as a dedicated service account. Use a singl
 process, a dedicated inbound and an agent-owned directory. Xray API stays local.
 Publish revisions using optimistic compare-and-swap; acknowledgment is only sent after
 local verified application. Transport failure retries the cached state; it is not a
-license to grant new credentials. No automatic expiry is implemented yet; offline
-revocation is delayed. Do not enable commercial subscriptions until expiry handling,
-token rotation/revocation, admin registration, subscription lifecycle and real Xray
-integration tests are complete. No production host or secret is configured.
+license to grant new credentials. Every credential now has a mandatory UTC Unix
+expiration; the node filters expired credentials at every application, including
+HTTP/transport failures, and persists the maximum observed clock value. Requires
+a correctly synchronized host clock and a running agent. Revocation before expiry
+while offline is still delayed. Rotation/revocation of node bearer tokens is
+available internally, not yet in Telegram admin. It changes control-plane access,
+not the VPN sessions. Do not enable commercial subscriptions until real Xray and
+subscription lifecycle integration tests are complete. No host is configured.
 
 The node uses bearer auth over verified TLS (not mutual TLS). mTLS can be added at
 deployment. Operational provisioning and secret rotation require a dedicated runbook.
+
+## Upgrade note
+This is a pre-release protocol change. Earlier snapshots have no expiry and are
+not compatible with the new mandatory expiry contract. Before any rollout with
+existing data, explicitly reconstruct snapshots from trusted subscription records;
+never infer expiration or discard node state. There is no live deployment assumed.

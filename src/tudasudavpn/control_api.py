@@ -43,7 +43,7 @@ def create_app(store: ControlStore) -> FastAPI:
         return JSONResponse({
             "revision": snapshot.revision,
             "credentials": [
-                {"key_id": str(c.key_id), "secret": str(c.secret)}
+                {"key_id": str(c.key_id), "secret": str(c.secret), "expires_at": c.expires_at}
                 for c in snapshot.credentials
             ],
         }, headers=headers)
