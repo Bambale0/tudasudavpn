@@ -1,0 +1,171 @@
+import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+from cryptography.fernet import Fernet
+
+from tudasudavpn.bot_store import metadata as bot_metadata
+from tudasudavpn.bot_store import plans, subscriptions, users
+from tudasudavpn.control_store import ControlStore, nodes
+from tudasudavpn.control_store import metadata as control_metadata
+from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, metadata
+from tudasudavpn.payments import Billing, Payment, orders, outbox
+
+
+class Stage:
+    def __init__(self, engine):
+        self.engine = engine
+        self.control = ControlStore(engine, Fernet(Fernet.generate_key()))
+        self.cipher = Fernet(Fernet.generate_key())
+        self.reg = self.control.register(test_fulfillment=True)
+        self.control.fetch(self.reg.node_id, self.reg.token)
+        self.provider = Mock()
+        self.payments = {}
+        self.provider.get.side_effect = lambda provider_id: self.payments[provider_id]
+        self.billing = Billing(engine, self.provider)
+        self.worker = Fulfillment(
+            self.billing, self.control, self.cipher,
+            TestNode(self.reg.node_id, "vless://{uuid}@vpn.example.invalid:443"),
+        )
+        with engine.begin() as db:
+            db.execute(users.insert(), [{"id": 123}, {"id": 456}])
+            self.plan_id = db.execute(plans.insert().values(
+                name="Example", duration_days=30, price_stars=100,
+                price_kopecks=100000, published=True,
+            ).returning(plans.c.id)).scalar_one()
+
+    def pay(self, user_id=123):
+        order_id, provider_id = uuid4(), uuid4()
+        self.billing.create_order(
+            order_id, user_id, self.plan_id, 1, "https://shop.example.invalid",
+        )
+        payment = Payment(provider_id, order_id, 100000, "succeeded", True, True, 0, None)
+        self.payments[provider_id] = payment
+        self.billing.apply(payment)
+        return order_id
+
+    def job(self, order_id):
+        with self.engine.connect() as db:
+            return db.execute(sa.select(outbox).where(
+                outbox.c.order_id == order_id,
+            )).mappings().one()
+
+    def subscription(self, user_id=123):
+        with self.engine.connect() as db:
+            return db.execute(sa.select(subscriptions).where(
+                subscriptions.c.user_id == user_id,
+            )).mappings().one_or_none()
+
+    def ack(self):
+        snapshot = self.control.fetch(self.reg.node_id, self.reg.token)
+        self.control.acknowledge(self.reg.node_id, self.reg.token, snapshot.revision)
+        return snapshot
+
+
+@pytest.fixture
+def stage():
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("PostgreSQL integration database not configured")
+    engine = sa.create_engine(url, hide_parameters=True)
+    schema = f"fulfill_test_{uuid4().hex}"
+    isolated = engine.execution_options(schema_translate_map={None: schema})
+    try:
+        with engine.begin() as db:
+            db.execute(sa.schema.CreateSchema(schema))
+        control_metadata.create_all(isolated)
+        bot_metadata.create_all(isolated)
+        metadata.create_all(isolated)
+        yield Stage(isolated)
+    finally:
+        with engine.begin() as db:
+            db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+        engine.dispose()
+
+
+def test_paid_order_ack_gate_and_duplicate_workers(stage):
+    order = stage.pay()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: stage.worker.process(order), range(2)))
+    assert results == ["waiting_ack", "waiting_ack"]
+    assert stage.subscription() is None
+    target = stage.job(order)
+    assert target["node_revision"] == 1
+    assert target["processed_at"] is None
+    assert stage.worker.process(order) == "waiting_ack"
+    snapshot = stage.ack()
+    assert len(snapshot.credentials) == 1
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: stage.worker.process(order), range(2)))
+    assert results == ["complete", "complete"]
+    sub = stage.subscription()
+    assert sub["expires_at"] == target["target_expires_at"]
+    config = stage.cipher.decrypt(bytes(sub["encrypted_config"]))
+    assert str(snapshot.credentials[0].secret).encode() in config
+    assert stage.job(order)["processed_at"] is not None
+
+
+def test_concurrent_renewals_keep_same_key_and_each_add_once(stage):
+    first, second = stage.pay(), stage.pay()
+    assert stage.worker.process(first) == "waiting_ack"
+    assert stage.worker.process(second) == "waiting_previous_order"
+    original = stage.ack().credentials[0]
+    assert stage.worker.process(first) == "complete"
+    initial = stage.subscription()
+    assert stage.worker.process(second) == "waiting_ack"
+    assert stage.subscription()["expires_at"] == initial["expires_at"]
+    renewed = stage.ack().credentials[0]
+    assert renewed.key_id == original.key_id and renewed.secret == original.secret
+    assert renewed.expires_at == original.expires_at + 30 * 86400
+    assert stage.worker.process(second) == "complete"
+    assert stage.worker.process(second) == "complete"
+    assert stage.subscription()["expires_at"].timestamp() == renewed.expires_at
+    assert stage.subscription()["encrypted_config"] == initial["encrypted_config"]
+
+
+def test_no_issue_for_unapproved_node(stage):
+    order = stage.pay()
+    with stage.engine.begin() as db:
+        db.execute(nodes.update().where(nodes.c.id == stage.reg.node_id).values(
+            test_fulfillment=False,
+        ))
+    assert stage.worker.process(order) == "waiting_test_node"
+    assert stage.subscription() is None
+    assert stage.job(order)["node_revision"] is None
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(assignments)) == 0
+
+
+def test_refunded_before_grant_requires_review(stage):
+    order = stage.pay()
+    provider_id = stage.billing.order(order)["provider_id"]
+    stage.payments[provider_id] = replace(stage.payments[provider_id], refunded=100000)
+    assert stage.worker.process(order) == "review"
+    assert stage.job(order)["review_reason"] == "payment_not_verified"
+    assert stage.subscription() is None
+    assert stage.control.fetch(stage.reg.node_id, stage.reg.token) is None
+
+
+def test_newer_snapshot_without_ack_does_not_activate(stage):
+    first, second = stage.pay(), stage.pay(456)
+    assert stage.worker.process(first) == "waiting_ack"
+    stage.ack()
+    assert stage.worker.process(second) == "waiting_ack"
+    assert stage.worker.process(first) == "waiting_ack"
+    assert stage.subscription() is None
+    stage.ack()
+    assert stage.worker.process(first) == "complete"
+    assert stage.worker.process(second) == "complete"
+
+
+def test_unpaid_order_never_creates_assignment(stage):
+    order = uuid4()
+    stage.billing.create_order(order, 123, stage.plan_id, 1, "https://shop.example.invalid")
+    assert stage.worker.process(order) == "waiting_payment"
+    assert stage.control.fetch(stage.reg.node_id, stage.reg.token) is None
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(orders.c.status).where(orders.c.id == order)) == "creating"

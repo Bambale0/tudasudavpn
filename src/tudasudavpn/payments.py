@@ -13,6 +13,7 @@ import httpx
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tudasudavpn.bot_store import metadata, plans, users
 
@@ -51,7 +52,30 @@ outbox = sa.Table(
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
               server_default=sa.func.now()),
     sa.Column("processed_at", sa.DateTime(timezone=True)),
+    sa.Column("next_attempt", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+    sa.Column("review_reason", sa.String(64)),
+    sa.Column("node_revision", sa.BigInteger()),
+    sa.Column("target_expires_at", sa.DateTime(timezone=True)),
+    sa.CheckConstraint(
+        "(node_revision IS NULL AND target_expires_at IS NULL) OR "
+        "(node_revision > 0 AND target_expires_at IS NOT NULL)",
+        name="ck_fulfillment_target",
+    ),
 )
+sa.Index("ix_fulfillment_due", outbox.c.next_attempt, outbox.c.order_id,
+         postgresql_where=outbox.c.processed_at.is_(None) & outbox.c.review_reason.is_(None))
+
+
+async def pending_fulfillment(engine: AsyncEngine, user_id: int) -> bool:
+    query = sa.select(sa.exists(
+        sa.select(1).select_from(orders.join(outbox)).where(
+            orders.c.user_id == user_id, orders.c.status == "paid",
+            outbox.c.processed_at.is_(None),
+        )
+    ))
+    async with engine.connect() as db:
+        return bool(await db.scalar(query))
 
 
 class PaymentError(RuntimeError):
