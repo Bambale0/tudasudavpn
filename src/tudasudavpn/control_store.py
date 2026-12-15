@@ -22,6 +22,8 @@ nodes = sa.Table(
     sa.Column("applied_revision", sa.BigInteger(), nullable=False, server_default="0"),
     sa.Column("snapshot", sa.LargeBinary()),
     sa.Column("last_seen", sa.DateTime(timezone=True)),
+    sa.Column("last_ack_at", sa.DateTime(timezone=True)),
+    sa.Column("test_fulfillment", sa.Boolean(), nullable=False, server_default=sa.false()),
     sa.CheckConstraint("desired_revision >= 0", name="ck_node_desired"),
     sa.CheckConstraint(
         "applied_revision >= 0 AND applied_revision <= desired_revision",
@@ -77,10 +79,12 @@ class ControlStore:
     def _audit(self, db: Connection, node_id: UUID, action: str, revision: int) -> None:
         db.execute(events.insert().values(node_id=node_id, action=action, revision=revision))
 
-    def register(self) -> Registration:
+    def register(self, *, test_fulfillment: bool = False) -> Registration:
         reg = Registration(uuid4(), secrets.token_urlsafe(32))
         with self.engine.begin() as db:
-            db.execute(nodes.insert().values(id=reg.node_id, token_digest=digest(reg.token)))
+            db.execute(nodes.insert().values(
+                id=reg.node_id, token_digest=digest(reg.token), test_fulfillment=test_fulfillment,
+            ))
             self._audit(db, reg.node_id, "register", 0)
         return reg
 
@@ -118,35 +122,50 @@ class ControlStore:
                 db.execute(nodes.update().where(nodes.c.id == node_id).values(token_digest=None))
                 self._audit(db, node_id, "revoke_token", row["desired_revision"])
 
+    def locked_snapshot(self, db: Connection, node_id: UUID):
+        row = self._locked(db, node_id)
+        if row is None:
+            raise KeyError("Unknown node")
+        credentials = ()
+        if row["snapshot"] is not None:
+            credentials = self._decode(
+                node_id, row["desired_revision"], row["snapshot"],
+            ).credentials
+        return row, credentials
+
     def publish(
         self, node_id: UUID, expected_revision: int, credentials: tuple[Credential, ...]
     ) -> int:
+        with self.engine.begin() as db:
+            return self.publish_in_transaction(db, node_id, expected_revision, credentials)
+
+    def publish_in_transaction(
+        self, db: Connection, node_id: UUID, expected_revision: int,
+        credentials: tuple[Credential, ...],
+    ) -> int:
+        """Publish atomically with the caller's durable entitlement changes."""
         if (len({c.key_id for c in credentials}) != len(credentials)
                 or len({c.secret for c in credentials}) != len(credentials)):
             raise ValueError("Duplicate desired key or credential")
         desired = sorted((str(c.key_id), str(c.secret), c.expires_at) for c in credentials)
-        with self.engine.begin() as db:
-            row = self._locked(db, node_id)
-            if row is None:
-                raise KeyError("Unknown node")
-            if expected_revision != row["desired_revision"]:
-                raise RevisionConflict
-            if row["snapshot"] is not None:
-                old = self._decode(node_id, row["desired_revision"], row["snapshot"])
-                previous = sorted(
-                    (str(c.key_id), str(c.secret), c.expires_at) for c in old.credentials
-                )
-                if desired == previous:
-                    return expected_revision
-            revision = expected_revision + 1
-            payload = json.dumps({
-                "node": str(node_id), "revision": revision, "keys": desired,
-            }).encode()
-            db.execute(nodes.update().where(nodes.c.id == node_id).values(
-                desired_revision=revision, snapshot=self.cipher.encrypt(payload),
-            ))
-            self._audit(db, node_id, "publish", revision)
-            return revision
+        row, previous_keys = self.locked_snapshot(db, node_id)
+        if expected_revision != row["desired_revision"]:
+            raise RevisionConflict
+        if row["snapshot"] is not None:
+            previous = sorted(
+                (str(c.key_id), str(c.secret), c.expires_at) for c in previous_keys
+            )
+            if desired == previous:
+                return expected_revision
+        revision = expected_revision + 1
+        payload = json.dumps({
+            "node": str(node_id), "revision": revision, "keys": desired,
+        }).encode()
+        db.execute(nodes.update().where(nodes.c.id == node_id).values(
+            desired_revision=revision, snapshot=self.cipher.encrypt(payload),
+        ))
+        self._audit(db, node_id, "publish", revision)
+        return revision
 
     def _decode(self, node_id: UUID, revision: int, encrypted: bytes) -> Snapshot:
         payload = json.loads(self.cipher.decrypt(bytes(encrypted)))
@@ -169,8 +188,9 @@ class ControlStore:
             row = self._authenticate(db, node_id, token)
             if not 1 <= revision <= row["desired_revision"]:
                 raise RevisionConflict
-            db.execute(nodes.update().where(nodes.c.id == node_id).values(
-                applied_revision=max(revision, row["applied_revision"]), last_seen=sa.func.now(),
-            ))
+            values = {"last_seen": sa.func.now()}
+            if revision >= row["applied_revision"]:
+                values.update(applied_revision=revision, last_ack_at=sa.func.now())
+            db.execute(nodes.update().where(nodes.c.id == node_id).values(**values))
             if revision > row["applied_revision"]:
                 self._audit(db, node_id, "acknowledge", revision)

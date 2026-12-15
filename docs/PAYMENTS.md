@@ -26,7 +26,7 @@ returns 503 so delivery can retry. Polling is an independent recovery route.
 Orders are immutable snapshots. Idempotence-Key is the order UUID; after 23h
 without a provider ID the ambiguous order moves to review, not a new POST.
 A successful verified payment atomically writes a paid order and one durable
-fulfillment item. No automatic subscription activation is introduced yet.
+fulfillment item. See FULFILLMENT.md for isolated test-node activation.
 Payment worker retries the same order, not a new charge.
 
 Before live sales: authenticated web checkout and identity binding, shop and

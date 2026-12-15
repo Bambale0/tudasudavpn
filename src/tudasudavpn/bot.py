@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.config import Settings, can_admin
+from tudasudavpn.payments import pending_fulfillment
 
 PAGE_SIZE = 8
 
@@ -190,8 +191,11 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
 
     async def show_subscription(message: Message, user_id: int) -> None:
         subscription = await store.subscription(user_id)
+        pending = await pending_fulfillment(store.engine, user_id)
+        notice = "\nОплата подтверждена. Подключение готовится." if pending else ""
         if subscription is None:
-            await message.answer("У вас пока нет подписки.", reply_markup=keyboard(HOME))
+            text = notice.strip() or "У вас пока нет подписки."
+            await message.answer(text, reply_markup=keyboard(HOME))
             return
         expiry = subscription.expires_at.astimezone(timezone.utc)
         status = "Активна" if subscription.active else "Неактивна"
@@ -199,7 +203,7 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
         if subscription.active and subscription.has_config and cipher is not None:
             buttons = [("Скачать конфигурацию", "config"), ("Показать QR", "qr"), HOME]
         await message.answer(
-            f"{subscription.plan_name}\nСтатус: {status}\nДо {expiry:%d.%m.%Y %H:%M} UTC",
+            f"{subscription.plan_name}\nСтатус: {status}\nДо {expiry:%d.%m.%Y %H:%M} UTC{notice}",
             reply_markup=keyboard(*buttons),
         )
 

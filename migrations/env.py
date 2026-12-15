@@ -5,10 +5,11 @@ from sqlalchemy import create_engine, pool
 
 from tudasudavpn.bot_store import metadata as bot_metadata
 from tudasudavpn.control_store import metadata as control_metadata
+from tudasudavpn.fulfillment import metadata as fulfillment_metadata
 from tudasudavpn.payments import orders
 
 assert orders.metadata is bot_metadata
-metadata = [control_metadata, bot_metadata]
+metadata = [control_metadata, bot_metadata, fulfillment_metadata]
 
 url = os.environ["DATABASE_URL"]
 if context.is_offline_mode():

@@ -1,0 +1,253 @@
+"""Durable two-phase fulfillment for the explicitly isolated test environment."""
+
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+import sqlalchemy as sa
+from cryptography.fernet import Fernet
+from sqlalchemy.dialects.postgresql import insert
+
+from tudasudavpn.bot_store import subscriptions, users
+from tudasudavpn.control_store import ControlStore, nodes
+from tudasudavpn.payments import Billing, billing_from_env, orders, outbox
+from tudasudavpn.vpn import Credential
+
+log = logging.getLogger(__name__)
+metadata = sa.MetaData()
+assignments = sa.Table(
+    "vpn_assignments", metadata,
+    sa.Column("user_id", sa.ForeignKey(users.c.id), primary_key=True, autoincrement=False),
+    sa.Column("node_id", sa.ForeignKey(nodes.c.id), nullable=False),
+    sa.Column("key_id", sa.Uuid(), nullable=False, unique=True),
+    sa.Column("encrypted_config", sa.LargeBinary(), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+)
+sa.Index("ix_vpn_assignments_node_id", assignments.c.node_id)
+
+
+@dataclass(frozen=True)
+class TestNode:
+    __test__ = False
+    node_id: UUID
+    template: str = field(repr=False)
+    freshness_seconds: int = 120
+
+    def __post_init__(self):
+        if not 1 <= self.freshness_seconds <= 3600:
+            raise ValueError("Invalid node freshness threshold")
+        self.config(uuid4())
+
+    def config(self, secret: UUID) -> bytes:
+        if not self.template.startswith("vless://{uuid}@") or self.template.count("{uuid}") != 1:
+            raise ValueError("Invalid test configuration template")
+        text = self.template.replace("{uuid}", str(secret))
+        if (not 8 < len(text) <= 1024 or any(not 33 <= ord(c) <= 126 for c in text)
+                or "{" in text or "}" in text):
+            raise ValueError("Invalid test configuration template")
+        parsed = urlsplit(text)
+        if (parsed.scheme != "vless" or parsed.username != str(secret) or parsed.password
+                or not parsed.hostname or not parsed.port):
+            raise ValueError("Invalid test configuration endpoint")
+        return text.encode("ascii")
+
+
+class Fulfillment:
+    def __init__(
+        self, billing: Billing, control: ControlStore, cipher: Fernet, node: TestNode,
+    ):
+        if billing.engine is not control.engine:
+            raise ValueError("Fulfillment requires one transactional database")
+        self.billing = billing
+        self.control = control
+        self.cipher = cipher
+        self.node = node
+
+    def _review(self, db, order_id: UUID, reason: str) -> str:
+        db.execute(outbox.update().where(outbox.c.order_id == order_id).values(
+            review_reason=reason,
+        ))
+        return "review"
+
+    def process(self, order_id: UUID) -> str:
+        # Re-read provider before granting or finalizing. Never hold DB locks over HTTP.
+        order = self.billing.order(order_id)
+        if order is None or order["status"] != "paid" or not order["provider_id"]:
+            return "waiting_payment"
+        with self.billing.engine.connect() as db:
+            job = db.execute(sa.select(outbox).where(
+                outbox.c.order_id == order_id,
+            )).mappings().one_or_none()
+        if job is None:
+            return "waiting_payment"
+        if job["processed_at"] is not None:
+            return "complete"
+        if job["review_reason"] is not None:
+            return "review"
+        payment = self.billing.provider.get(order["provider_id"])
+        valid = (
+            payment.id == order["provider_id"] and payment.order_id == order_id
+            and payment.amount == order["amount_kopecks"] and payment.test
+            and payment.status == "succeeded" and payment.paid and not payment.refunded
+        )
+
+        with self.billing.engine.begin() as db:
+            # One order and one user at a time; all writers follow order -> user -> node.
+            row = db.execute(sa.select(orders).where(
+                orders.c.id == order_id,
+            ).with_for_update()).mappings().one()
+            job = db.execute(sa.select(outbox).where(
+                outbox.c.order_id == order_id,
+            ).with_for_update()).mappings().one()
+            if job["processed_at"] is not None:
+                return "complete"
+            if job["review_reason"] is not None:
+                return "review"
+            if not valid or row["status"] != "paid" or row["provider_id"] != payment.id:
+                return self._review(db, order_id, "payment_not_verified")
+            user_id = row["user_id"]
+            db.execute(sa.select(users.c.id).where(
+                users.c.id == user_id,
+            ).with_for_update()).scalar_one()
+            other_pending = db.scalar(sa.select(sa.exists(
+                sa.select(1).select_from(orders.join(outbox)).where(
+                    orders.c.user_id == user_id, outbox.c.order_id != order_id,
+                    outbox.c.node_revision.is_not(None), outbox.c.processed_at.is_(None),
+                )
+            )))
+            if other_pending:
+                return "waiting_previous_order"
+
+            assignment = db.execute(sa.select(assignments).where(
+                assignments.c.user_id == user_id,
+            )).mappings().one_or_none()
+            previous = db.execute(sa.select(subscriptions).where(
+                subscriptions.c.user_id == user_id,
+            ).with_for_update()).mappings().one_or_none()
+            if previous is not None and (assignment is None or previous["revoked_at"] is not None):
+                return self._review(db, order_id, "existing_subscription_requires_review")
+            if assignment is not None and assignment["node_id"] != self.node.node_id:
+                return self._review(db, order_id, "node_assignment_changed")
+
+            node, keys = self.control.locked_snapshot(db, self.node.node_id)
+            if not node["test_fulfillment"] or node["token_digest"] is None:
+                return "waiting_test_node"
+            now = db.scalar(sa.select(sa.func.clock_timestamp()))
+            fresh_since = now - timedelta(seconds=self.node.freshness_seconds)
+            if node["last_seen"] is None or node["last_seen"] < fresh_since:
+                return "waiting_test_node"
+            current = None
+            if assignment is not None:
+                current = next((c for c in keys if c.key_id == assignment["key_id"]), None)
+                if current is None:
+                    return self._review(db, order_id, "assigned_key_missing")
+                config = self.cipher.decrypt(bytes(assignment["encrypted_config"]))
+                if urlsplit(config.decode("ascii")).username != str(current.secret):
+                    return self._review(db, order_id, "assigned_key_changed")
+
+            if job["node_revision"] is not None:
+                if (current is None
+                        or current.expires_at != int(job["target_expires_at"].timestamp())
+                        or current.expires_at <= now.timestamp()):
+                    return self._review(db, order_id, "target_credential_changed_or_expired")
+                if (node["applied_revision"] != node["desired_revision"]
+                        or node["applied_revision"] < job["node_revision"]
+                        or node["last_ack_at"] is None or node["last_ack_at"] < fresh_since):
+                    return "waiting_ack"
+                statement = insert(subscriptions).values(
+                    user_id=user_id, plan_name=row["plan_name"],
+                    expires_at=job["target_expires_at"], revoked_at=None,
+                    encrypted_config=assignment["encrypted_config"],
+                ).on_conflict_do_update(index_elements=[subscriptions.c.user_id], set_={
+                    "plan_name": row["plan_name"], "expires_at": job["target_expires_at"],
+                    "encrypted_config": assignment["encrypted_config"],
+                })
+                db.execute(statement)
+                db.execute(outbox.update().where(outbox.c.order_id == order_id).values(
+                    processed_at=sa.func.now(),
+                ))
+                return "complete"
+
+            if previous is not None:
+                if current is None or current.expires_at != int(previous["expires_at"].timestamp()):
+                    return self._review(db, order_id, "subscription_key_mismatch")
+            elif assignment is not None:
+                return self._review(db, order_id, "assignment_without_subscription")
+            try:
+                base = max(now, previous["expires_at"]) if previous is not None else now
+                expiry = datetime.fromtimestamp(
+                    int((base + timedelta(days=row["duration_days"])).timestamp()), timezone.utc,
+                )
+            except (OverflowError, OSError, ValueError):
+                return self._review(db, order_id, "invalid_subscription_duration")
+            if current is None:
+                credential = Credential(uuid4(), uuid4(), int(expiry.timestamp()))
+                db.execute(assignments.insert().values(
+                    user_id=user_id, node_id=self.node.node_id, key_id=credential.key_id,
+                    encrypted_config=self.cipher.encrypt(self.node.config(credential.secret)),
+                ))
+            else:
+                credential = Credential(current.key_id, current.secret, int(expiry.timestamp()))
+            target = tuple(c for c in keys if c.key_id != credential.key_id) + (credential,)
+            revision = self.control.publish_in_transaction(
+                db, self.node.node_id, node["desired_revision"], target,
+            )
+            db.execute(outbox.update().where(outbox.c.order_id == order_id).values(
+                node_revision=revision, target_expires_at=expiry,
+            ))
+            return "waiting_ack"
+
+    def run_due(self, *, limit: int = 20, retry_seconds: int = 60) -> int:
+        if not 1 <= limit <= 100 or not 1 <= retry_seconds <= 3600:
+            raise ValueError("Invalid fulfillment worker limits")
+        with self.billing.engine.begin() as db:
+            ids = db.execute(sa.select(outbox.c.order_id).where(
+                outbox.c.processed_at.is_(None), outbox.c.review_reason.is_(None),
+                outbox.c.next_attempt <= sa.func.now(),
+            ).order_by(outbox.c.next_attempt, outbox.c.order_id).limit(limit)
+                .with_for_update(skip_locked=True)).scalars().all()
+            if ids:
+                db.execute(outbox.update().where(outbox.c.order_id.in_(ids)).values(
+                    next_attempt=datetime.now(timezone.utc) + timedelta(seconds=retry_seconds),
+                ))
+        for order_id in ids:
+            try:
+                self.process(order_id)
+            except Exception:
+                # Exceptions may contain decrypted configuration; only log opaque order ID.
+                log.warning("VPN fulfillment retry required for order %s", order_id)
+        return len(ids)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    if os.environ.get("VPN_TEST_FULFILLMENT_ENABLED") != "1":
+        raise RuntimeError("Test fulfillment disabled")
+    node = TestNode(
+        UUID(os.environ["VPN_TEST_NODE_ID"]), os.environ["VPN_TEST_CONFIG_TEMPLATE"],
+        int(os.environ.get("VPN_NODE_FRESHNESS_SECONDS", "120")),
+    )
+    interval = int(os.environ.get("FULFILLMENT_POLL_SECONDS", "15"))
+    if not 1 <= interval <= 3600:
+        raise ValueError("Invalid fulfillment polling interval")
+    billing = billing_from_env()
+    try:
+        worker = Fulfillment(
+            billing, ControlStore(billing.engine, Fernet(os.environ["CONTROL_ENCRYPTION_KEY"])),
+            Fernet(os.environ["VPN_CONFIG_KEY"]), node,
+        )
+        while True:
+            worker.run_due(retry_seconds=interval)
+            time.sleep(interval)
+    finally:
+        billing.provider.http.close()
+        billing.engine.dispose()
+
+
+if __name__ == "__main__":
+    main()
