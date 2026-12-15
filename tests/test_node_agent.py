@@ -57,3 +57,26 @@ def test_http_failure_still_checks_local_expiry():
         tick(control, state, backend)
     state.apply.assert_called_once_with(backend)
     control.ack.assert_not_called()
+
+
+def test_invalid_remote_credential_still_checks_local_expiry():
+    control, state, backend = Mock(), Mock(), Mock()
+    control.fetch.return_value = Desired.model_validate({
+        "revision": 2,
+        "credentials": [{"key_id": str(uuid4()), "secret": "invalid", "expires_at": 200}],
+    })
+    with pytest.raises(ValueError):
+        tick(control, state, backend)
+    state.save.assert_not_called()
+    state.apply.assert_called_once_with(backend)
+    control.ack.assert_not_called()
+
+
+def test_conflicting_remote_revision_still_checks_local_expiry():
+    control, state, backend = Mock(), Mock(), Mock()
+    control.fetch.return_value = Desired(revision=1, credentials=[])
+    state.save.side_effect = ValueError("Conflicting desired state revision")
+    with pytest.raises(ValueError):
+        tick(control, state, backend)
+    state.apply.assert_called_once_with(backend)
+    control.ack.assert_not_called()

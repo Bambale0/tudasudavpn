@@ -36,3 +36,8 @@ This is a pre-release protocol change. Earlier snapshots have no expiry and are
 not compatible with the new mandatory expiry contract. Before any rollout with
 existing data, explicitly reconstruct snapshots from trusted subscription records;
 never infer expiration or discard node state. There is no live deployment assumed.
+
+ACK confirms reconciliation of the effective (unexpired) credentials at the time
+of application, not proof that each credential in that revision is still active.
+Expiration is checked on synchronization ticks, not per network packet. Existing
+sessions, timing bounds and recovery after agent failure need live tests.
