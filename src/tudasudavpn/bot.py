@@ -37,6 +37,7 @@ from tudasudavpn.content import (
 )
 from tudasudavpn.content import LABELS as CONTENT_LABELS
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
+from tudasudavpn.device_guides import DEVICE_GUIDES, GUIDES, ROUTER_GUIDES
 from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict, metrics_text
@@ -147,7 +148,9 @@ def build_router(
 
     async def show_home(message: Message, user_id: int) -> None:
         await store.register(user_id)
-        content = await Content(store.engine).read(*CONTENT_LABELS)
+        content = await Content(store.engine).read(
+            *(key for key in CONTENT_LABELS if key not in GUIDES),
+        )
         rule = await Trials(store.engine).rule()
         buttons = [
             (value_or(content, f'{action.split(":", 1)[0]}_button', label), action)
@@ -391,7 +394,8 @@ def build_router(
         if key == "photo":
             current = "Фото задано." if value_or(rows, key) else "Фото пока не задано."
         else:
-            current = value_or(rows, key, "Пользовательское значение не задано.")
+            fallback = GUIDES[key][1] if key in GUIDES else "Пользовательское значение не задано."
+            current = value_or(rows, key, fallback)
         await message.answer(
             f"{CONTENT_LABELS[key]}\n\n{current}",
             reply_markup=keyboard(
@@ -1368,6 +1372,7 @@ def build_router(
     @router.callback_query(F.data.regexp(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|"
         r"news|news:on|news:off|"
+        r"guide:(?:ios|android|windows|macos|linux|tv|router|openwrt|keenetic|other_router)|"
         r"referral|admin:referrals:[0-9]{1,9}|admin:ref[pc]:[0-9]{1,16}:[0-9a-f]{32}|"
         r"admin:find|admin:p[er]:[0-9]{1,19}:[0-9]{1,19}|"
         r"admin:promo_new|admin:promos:[0-9]{1,9}|"
@@ -1964,11 +1969,40 @@ def build_router(
             contact = await store.support_contact()
             await message.answer(contact or "Поддержка доступна через обращения.",
                                  reply_markup=keyboard(("Мои обращения", "tickets:0"), HOME))
-        elif action in {"instructions", "faq"}:
-            rows = await Content(store.engine).read(action)
+        elif action == "instructions":
+            rows = await Content(store.engine).read("instructions")
             await message.answer(
-                value_or(rows, action, INSTRUCTIONS if action == "instructions"
-                         else "Частые вопросы пока не добавлены."),
+                value_or(rows, "instructions", INSTRUCTIONS) + "\n\nВыберите устройство:",
+                reply_markup=keyboard(
+                    *((GUIDES[key][0], "guide:" + key.removeprefix("guide_"))
+                      for key in DEVICE_GUIDES),
+                    ("Моя подписка", "subscription"), ("Поддержка", "support"), HOME,
+                ),
+                parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        elif action.startswith("guide:"):
+            key = "guide_" + action.split(":", 1)[1]
+            rows = await Content(store.engine).read(key)
+            buttons = []
+            if key == "guide_router":
+                buttons.extend(
+                    (GUIDES[router_key][0], "guide:" + router_key.removeprefix("guide_"))
+                    for router_key in ROUTER_GUIDES
+                )
+            elif key in ROUTER_GUIDES:
+                buttons.append(("Все роутеры", "guide:router"))
+            buttons.extend([
+                ("Моя подписка", "subscription"), ("Поддержка", "support"),
+                ("Все устройства", "instructions"), HOME,
+            ])
+            await message.answer(
+                value_or(rows, key, GUIDES[key][1]), reply_markup=keyboard(*buttons),
+                parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        elif action == "faq":
+            rows = await Content(store.engine).read("faq")
+            await message.answer(
+                value_or(rows, "faq", "Частые вопросы пока не добавлены."),
                 reply_markup=keyboard(("Моя подписка", "subscription"), HOME),
                 parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
             )

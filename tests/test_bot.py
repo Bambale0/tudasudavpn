@@ -30,6 +30,7 @@ from tudasudavpn.config import Settings
 from tudasudavpn.content import Content, content_items
 from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.control_store import nodes, settings_events
+from tudasudavpn.device_guides import DEVICE_GUIDES, GUIDES, ROUTER_GUIDES
 from tudasudavpn.fulfillment import metadata as assignment_metadata
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
 from tudasudavpn.notices import rules
@@ -941,6 +942,70 @@ def test_guided_trial_content_and_support(database_url):
                     assert await db.scalar(sa.select(sa.func.count()).select_from(tickets)) == 1
                     count = await db.scalar(sa.select(sa.func.count()).select_from(content_items))
                     assert count == 2
+        finally:
+            try:
+                async with engine.begin() as db:
+                    await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_device_guides_and_router_content(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"device_guides_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        store = BotStore(isolated)
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(control_metadata.create_all)
+                await db.run_sync(metadata.create_all)
+                await db.run_sync(assignment_metadata.create_all)
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store)
+
+                def callbacks(message):
+                    return [button.callback_data
+                            for row in message.reply_markup.inline_keyboard for button in row]
+
+                _, menu = await client.send("vpn:instructions")
+                assert "VLESS" in menu.text
+                for key in DEVICE_GUIDES:
+                    assert "vpn:guide:" + key.removeprefix("guide_") in callbacks(menu)
+                _, routers = await client.send("vpn:guide:router")
+                for key in ROUTER_GUIDES:
+                    assert "vpn:guide:" + key.removeprefix("guide_") in callbacks(routers)
+                for key, (_, default) in GUIDES.items():
+                    route = "vpn:guide:" + key.removeprefix("guide_")
+                    _, guide = await client.send(route)
+                    assert guide.text == default
+                    for action in ("vpn:subscription", "vpn:support", "vpn:instructions"):
+                        assert action in callbacks(guide)
+                    assert all(len(action.encode()) <= 64 for action in callbacks(guide))
+                    assert len(default.encode("utf-16-le")) // 2 <= 3000
+                denied, = await client.send("vpn:admin:ce:guide_openwrt:0")
+                assert denied.show_alert
+                _, editor = await client.send("vpn:admin:content", user=ADMIN)
+                assert "vpn:admin:content:guide_openwrt" in callbacks(editor)
+                _, card = await client.send("vpn:admin:content:guide_openwrt", user=ADMIN)
+                assert card.text.endswith(GUIDES["guide_openwrt"][1])
+                await client.send(callbacks(card)[0], user=ADMIN)
+                preview, = await client.send(
+                    "Обновлённая инструкция\nПроверьте модель.", user=ADMIN, message_id=81,
+                    reply_to=client.prompt_id,
+                )
+                save = callbacks(preview)[0]
+                await client.send(save, user=ADMIN)
+                _, guide = await client.send("vpn:guide:openwrt")
+                assert guide.text == "Обновлённая инструкция\nПроверьте модель."
+                _, preview = await client.send("vpn:admin:cr:guide_openwrt:1", user=ADMIN)
+                await client.send(callbacks(preview)[0], user=ADMIN)
+                _, guide = await client.send("vpn:guide:openwrt")
+                assert guide.text == GUIDES["guide_openwrt"][1]
         finally:
             try:
                 async with engine.begin() as db:

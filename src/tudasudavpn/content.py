@@ -5,6 +5,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tudasudavpn.bot_store import metadata
+from tudasudavpn.device_guides import GUIDES
 
 WELCOME = "tuda suda VPN"
 INSTRUCTIONS = (
@@ -19,8 +20,12 @@ LABELS = {
     "catalog_button": "Кнопка «Тарифы»", "subscription_button": "Кнопка «Моя подписка»",
     "instructions_button": "Кнопка «Как подключиться»", "support_button": "Кнопка «Поддержка»",
     "news_button": "Кнопка «Новости»", "faq_button": "Кнопка «Частые вопросы»",
+    **{key: f"Инструкция: {label}" for key, (label, _) in GUIDES.items()},
 }
-LIMITS = {"welcome": 800, "instructions": 1400, "faq": 1400, "photo": 512}
+LIMITS = {
+    "welcome": 800, "instructions": 1400, "faq": 1400, "photo": 512,
+    **{key: 3000 for key in GUIDES},
+}
 content_items = sa.Table(
     "bot_content_items", metadata,
     sa.Column("key", sa.String(32), primary_key=True),
@@ -42,7 +47,7 @@ def validate_content(key: str, revision: int, value: str | None, *, photo: bool 
         raise ContentConflict
     if value is not None:
         value = value.strip()
-        multiline = key in {"welcome", "instructions", "faq"}
+        multiline = key in {"welcome", "instructions", "faq"} or key in GUIDES
         if (not value or any(not c.isprintable() and not (multiline and c == "\n")
                              for c in value)
                 or len(value.encode("utf-16-le")) // 2 > LIMITS.get(key, 48)):
