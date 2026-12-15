@@ -438,8 +438,8 @@ def build_router(
         if admin:
             text = "Открытые обращения" if rows else "Открытых обращений нет."
         else:
+            buttons.insert(0, ("Создать обращение", "ticket_new"))
             text = ("Ваши обращения\n"
-                    "/ticket Тема | Сообщение — создать обращение. "
                     "Пароли, VPN-ключи и данные карты отправлять не нужно.")
         await message.answer(text, reply_markup=keyboard(*buttons))
 
@@ -471,7 +471,7 @@ def build_router(
             if admin:
                 buttons.insert(0, ("Ответить", f"admin:ta:{ticket_id:x}:{revision:x}"))
             else:
-                lines.append(f"/ticket_add {ticket_id} {revision} | Сообщение")
+                buttons.insert(0, ("Ответить", f"ticket_reply:{ticket_id:x}:{revision:x}"))
             buttons.insert(0, ("Закрыть", f"{prefix}tclose:{ticket_id}:{revision}"))
         await message.answer("\n\n".join(lines), reply_markup=keyboard(*buttons), parse_mode=None)
 
@@ -739,6 +739,11 @@ def build_router(
         "content_value": "Введите новое значение.",
         "content_photo": "Отправьте фото ответом на это сообщение.",
         "ticket_body": "Введите ответ клиенту (до 1000 символов, без ключей и паролей).",
+        "customer_title": "Введите тему обращения (до 100 символов).",
+        "customer_body": "Опишите вопрос (до 1000 символов, без ключей и паролей).",
+        "expense_date": "Введите дату расхода ГГГГ-ММ-ДД или «-» для сегодняшней даты UTC.",
+        "expense_amount": "Введите сумму расхода в рублях, например 1000.50.",
+        "expense_desc": "Введите описание расхода (до 160 символов).",
     }
 
     async def ask_input(message: Message, row, prefix: str = ""):
@@ -753,19 +758,30 @@ def build_router(
             row["actor_id"], row["id"], row["step"], sent.message_id,
         )
 
+    CUSTOMER_DRAFTS = {"customer_open", "customer_reply"}
+
     @router.message(Command("cancel"))
     async def cancel_input(message: Message):
         actor = message.from_user
         if actor is None or not is_private(message, actor.id):
             return
-        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
-            return
         await admin_drafts().cancel(actor.id)
-        await message.answer("Ввод отменён.", reply_markup=ADMIN_MENU)
+        menu = (ADMIN_MENU if can_admin(actor.id, message.chat.type, settings.admin_ids)
+                else keyboard(("Мои обращения", "tickets:0"), HOME))
+        await message.answer("Ввод отменён.", reply_markup=menu)
 
     async def input_preview(message: Message, row):
         data = row["data"]
-        if row["kind"] == "trial_rule":
+        if row["kind"] in CUSTOMER_DRAFTS:
+            title = (data["customer_title"] if row["kind"] == "customer_open"
+                     else f"Ответ в обращение #{data['ticket_id']}")
+            summary = f"{title}\n\n{data['customer_body']}"
+        elif row["kind"] == "expense":
+            summary = (
+                f"Расход: {signed_rub(data['expense_amount'])} ₽\n"
+                f"Дата: {data['expense_date']} UTC\n{data['expense_desc']}"
+            )
+        elif row["kind"] == "trial_rule":
             summary = (
                 f"Включить пробный доступ\nТариф: {data['plan_name']}\n"
                 f"Срок: {data['trial_days']} дн."
@@ -822,11 +838,13 @@ def build_router(
             summary = f"{data['name']}\n{data['days']} дн. · {data['stars']} ⭐"
         if row["kind"] == "plan_new":
             summary += "\nНовый тариф будет скрыт до публикации."
+        customer = row["kind"] in CUSTOMER_DRAFTS
+        prefix = "ticket_d" if customer else "admin:d"
         await message.answer(
             f"Проверьте изменения:\n\n{summary}", parse_mode=None,
             reply_markup=keyboard(
-                ("Сохранить", f"admin:dsave:{row['id'].hex}"),
-                ("Отмена", f"admin:dcancel:{row['id'].hex}"),
+                ("Отправить" if customer else "Сохранить", f"{prefix}save:{row['id'].hex}"),
+                ("Отмена", f"{prefix}cancel:{row['id'].hex}"),
             ),
         )
 
@@ -835,11 +853,37 @@ def build_router(
         try:
             await ask_input(message, row)
         except DraftConflict:
+            menu = keyboard(("Мои обращения", "tickets:0"), HOME) if kind in CUSTOMER_DRAFTS else (
+                ADMIN_MENU
+            )
             await message.answer("Открыт другой запрос. Используйте последний запрос.",
-                                 reply_markup=ADMIN_MENU)
+                                 reply_markup=menu)
+
+    async def apply_customer_input(db, row):
+        data, actor = row["data"], row["actor_id"]
+        service = Support(store.engine)
+        if row["kind"] == "customer_open":
+            return await service.open(
+                actor, data["message_id"], data["customer_title"], data["customer_body"], db=db,
+            )
+        if row["kind"] == "customer_reply":
+            await service.reply(
+                actor, data["message_id"], data["ticket_id"], data["revision"],
+                data["customer_body"], admin=False, db=db,
+            )
+            return data["ticket_id"]
+        raise DraftConflict
 
     async def apply_input(db, row):
         data, actor = row["data"], row["actor_id"]
+        if row["kind"] in CUSTOMER_DRAFTS:
+            raise DraftConflict
+        if row["kind"] == "expense":
+            expense_id = await Finance(store.engine).record_expense(
+                actor, data["message_id"], date.fromisoformat(data["expense_date"]),
+                data["expense_amount"], data["expense_desc"], db=db,
+            )
+            return f"expense:{expense_id}"
         if row["kind"] == "trial_rule":
             await Trials(store.engine).configure(
                 actor, data["revision"], data["enabled"], data.get("plan_id"),
@@ -905,16 +949,21 @@ def build_router(
     async def guided_input(message: Message):
         actor, reply = message.from_user, message.reply_to_message
         if (actor is None or not is_private(message, actor.id)
-                or not can_admin(actor.id, message.chat.type, settings.admin_ids)
                 or reply is None or reply.from_user is None
                 or reply.from_user.id != message.bot.id
                 or (message.text or "").startswith("/")):
             return
+        admin = can_admin(actor.id, message.chat.type, settings.admin_ids)
         row = await admin_drafts().read_reply(actor.id, reply.message_id)
         if row is None:
-            await message.answer("Запрос устарел. Откройте нужный раздел заново.",
-                                 reply_markup=ADMIN_MENU)
+            if admin:
+                await message.answer("Запрос устарел. Откройте нужный раздел заново.",
+                                     reply_markup=ADMIN_MENU)
             return
+        customer = row["kind"] in CUSTOMER_DRAFTS
+        if not admin and not customer:
+            return
+        menu = keyboard(("Мои обращения", "tickets:0"), HOME) if customer else ADMIN_MENU
         data = dict(row["data"])
         raw = (message.text or "").strip()
         step = row["step"]
@@ -959,7 +1008,26 @@ def build_router(
                 request = await admin_drafts().finish_reply(row, create_grant)
                 await grant_preview(message, request)
                 return
-            if step == "trial_days":
+            if step == "customer_title":
+                data["customer_title"] = ticket_text(raw, length=100, multiline=False)
+                next_step = "customer_body"
+            elif step == "customer_body":
+                data["customer_body"] = ticket_text(raw, length=1000)
+                data["message_id"], next_step = message.message_id, "confirm"
+            elif step == "expense_date":
+                today = datetime.now(timezone.utc).date()
+                day = today if raw == "-" else date.fromisoformat(raw)
+                if day > today or (raw != "-" and day.isoformat() != raw):
+                    raise ValueError
+                data["expense_date"], next_step = day.isoformat(), "expense_amount"
+            elif step == "expense_amount":
+                data["expense_amount"], next_step = parse_rub(raw), "expense_desc"
+            elif step == "expense_desc":
+                if not 1 <= len(raw) <= 160 or not raw.isprintable():
+                    raise ValueError
+                data["expense_desc"], next_step = raw, "confirm"
+                data["message_id"] = message.message_id
+            elif step == "trial_days":
                 days = positive_id(raw)
                 if days >= 2**31:
                     raise ValueError
@@ -1054,7 +1122,7 @@ def build_router(
             )
         except (DraftConflict, BroadcastConflict, GrantConflict):
             await message.answer("Запрос изменился. Откройте раздел заново.",
-                                 reply_markup=ADMIN_MENU)
+                                 reply_markup=menu)
 
     @router.message(F.photo, F.reply_to_message)
     async def guided_photo(message: Message):
@@ -1390,6 +1458,8 @@ def build_router(
         r"admin:c[er]:[a-z_]{1,24}:[0-9a-f]{1,16}|"
         r"admin:tr:[0-9a-f]{1,16}:[01]|admin:ta:[0-9a-f]{1,16}:[0-9a-f]{1,16}|"
         r"(?:admin:)?tickets:[0-9]{1,9}|"
+        r"ticket_new|ticket_reply:[0-9a-f]{1,16}:[0-9a-f]{1,16}|"
+        r"ticket_d(?:save|cancel):[0-9a-f]{32}|admin:expense_new|"
         r"(?:admin:)?ticket:[0-9]{1,19}:[0-9]{1,9}|"
         r"(?:admin:)?tclose:[0-9]{1,19}:[0-9]{1,19}|"
         r"(?:admin:)?catalog:[0-9]{1,9}|admin:new|admin:plan:[0-9]{1,19}|"
@@ -1536,6 +1606,46 @@ def build_router(
             except TicketConflict:
                 await message.answer("Обращение изменилось. Откройте его заново.",
                                      reply_markup=keyboard(("Обращения", "admin:tickets:0")))
+        elif action == "ticket_new":
+            await store.register(user_id)
+            await start_input(message, user_id, "customer_open", "customer_title", {})
+        elif action.startswith("ticket_reply:"):
+            _, raw_id, raw_revision = action.split(":")
+            try:
+                ticket_id, revision = int(raw_id, 16), int(raw_revision, 16)
+                if not 1 <= ticket_id < 2**63 or not 1 <= revision < 2**63:
+                    raise TicketConflict
+                ticket, _ = await Support(store.engine).card(ticket_id, user_id, 0, 1)
+                if ticket["closed_at"] is not None or ticket["revision"] != revision:
+                    raise TicketConflict
+                await start_input(message, user_id, "customer_reply", "customer_body", {
+                    "ticket_id": ticket_id, "revision": revision,
+                })
+            except TicketConflict:
+                await message.answer("Обращение недоступно или изменилось.",
+                                     reply_markup=keyboard(("Мои обращения", "tickets:0")))
+        elif action.startswith(("ticket_dsave:", "ticket_dcancel:")):
+            mode, raw_id = action.split(":")
+            draft_id = UUID(hex=raw_id)
+            try:
+                row = await admin_drafts().read(user_id, draft_id, "confirm")
+                if row is None or row["kind"] not in CUSTOMER_DRAFTS:
+                    raise DraftConflict
+                if mode == "ticket_dcancel":
+                    await admin_drafts().cancel(user_id, draft_id)
+                    await show_tickets(message, user_id, 0, admin=False)
+                else:
+                    ticket_id = await admin_drafts().finish(
+                        user_id, draft_id, apply_customer_input,
+                    )
+                    await show_ticket(message, user_id, ticket_id, 0, admin=False)
+            except (DraftConflict, TicketConflict):
+                await message.answer(
+                    "Запрос устарел или уже обработан. Проверьте свои обращения.",
+                    reply_markup=keyboard(("Мои обращения", "tickets:0")),
+                )
+        elif action == "admin:expense_new":
+            await start_input(message, user_id, "expense", "expense_date", {})
         elif action.startswith(("tickets:", "admin:tickets:")):
             await show_tickets(message, user_id, int(action.rsplit(":", 1)[1]), admin=admin_action)
         elif action.startswith(("ticket:", "admin:ticket:", "tclose:", "admin:tclose:")):
@@ -1571,10 +1681,10 @@ def build_router(
                 f"{signed_rub(report.operating_balance)} ₽\n\n"
                 f"Оплатили из новых пользователей: {report.converted} из {report.registrations}\n"
                 f"Повторно купили из покупателей прошлого периода: "
-                f"{report.returning_buyers} из {report.prior_buyers}\n\n"
-                "/expense ГГГГ-ММ-ДД СУММА | Описание",
+                f"{report.returning_buyers} из {report.prior_buyers}",
                 reply_markup=keyboard(
                     *((label, f"admin:finance:{key}") for key, label in PERIOD_LABELS.items()),
+                    ("Добавить расход", "admin:expense_new"),
                     ("Экспорт CSV", f"admin:financecsv:{period}"), ADMIN_HOME,
                 ),
             )
@@ -1862,6 +1972,11 @@ def build_router(
                         await show_referrals(message)
                     elif result == "trial":
                         await show_trial_settings(message)
+                    elif isinstance(result, str) and result.startswith("expense:"):
+                        await message.answer(
+                            f"Расход №{result.split(':', 1)[1]} записан.",
+                            reply_markup=keyboard(("Финансы", "admin:finance:day"), ADMIN_HOME),
+                        )
                     elif isinstance(result, str) and result.startswith("content:"):
                         await show_content(message, result.split(":", 1)[1])
                     elif isinstance(result, str) and result.startswith("ticket:"):
@@ -1968,7 +2083,8 @@ def build_router(
         elif action == "support":
             contact = await store.support_contact()
             await message.answer(contact or "Поддержка доступна через обращения.",
-                                 reply_markup=keyboard(("Мои обращения", "tickets:0"), HOME))
+                                 reply_markup=keyboard(("Мои обращения", "tickets:0"),
+                                                       ("Создать обращение", "ticket_new"), HOME))
         elif action == "instructions":
             rows = await Content(store.engine).read("instructions")
             await message.answer(

@@ -31,6 +31,7 @@ from tudasudavpn.content import Content, content_items
 from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.control_store import nodes, settings_events
 from tudasudavpn.device_guides import DEVICE_GUIDES, GUIDES, ROUTER_GUIDES
+from tudasudavpn.finance import expenses
 from tudasudavpn.fulfillment import metadata as assignment_metadata
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
 from tudasudavpn.notices import rules
@@ -1006,6 +1007,101 @@ def test_device_guides_and_router_content(database_url):
                 await client.send(callbacks(preview)[0], user=ADMIN)
                 _, guide = await client.send("vpn:guide:openwrt")
                 assert guide.text == GUIDES["guide_openwrt"][1]
+        finally:
+            try:
+                async with engine.begin() as db:
+                    await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_customer_ticket_wizard_and_expense(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"customer_expense_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        store = BotStore(isolated)
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(control_metadata.create_all)
+                await db.run_sync(metadata.create_all)
+                await db.run_sync(assignment_metadata.create_all)
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store)
+
+                async def reply(value, msg, user=USER):
+                    return await client.send(
+                        value, user=user, message_id=msg, reply_to=client.prompt_id,
+                    )
+
+                def button(message, label):
+                    return next(
+                        b.callback_data for row in message.reply_markup.inline_keyboard
+                        for b in row if b.text == label
+                    )
+
+                _, support = await client.send("vpn:support")
+                await client.send(button(support, "Создать обращение"))
+                await reply("Подключение", 101)
+                invalid, = await reply("vless://synthetic", 102)
+                assert "Неверное" in invalid.text
+                preview, = await reply("Не подключается", 103)
+                save = button(preview, "Отправить")
+                async with isolated.connect() as db:
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(tickets)) == 0
+                denied, = await client.send(save.replace("ticket_dsave", "admin:dsave"))
+                assert denied.show_alert
+                _, denied = await client.send(save, user=SECOND_USER)
+                assert "устарел" in denied.text
+                _, card = await client.send(save)
+                assert "Подключение" in card.text
+                await client.send(save)
+                async with isolated.connect() as db:
+                    ticket = (await db.execute(sa.select(tickets))).mappings().one()
+                    ticket_id = ticket["id"]
+                answer = button(card, "Ответить")
+                _, denied = await client.send(answer, user=SECOND_USER)
+                assert "недоступно" in denied.text
+                await client.send(answer)
+                preview, = await reply("Проверил настройки", 104)
+                save = button(preview, "Отправить")
+                await client.send(save)
+                await client.send(save)
+                await client.send(f"vpn:ticket_reply:{ticket_id:x}:2")
+                preview, = await reply("Поздний ответ", 105)
+                await Support(isolated).close(USER, ticket_id, 2, admin=False)
+                _, stale = await client.send(button(preview, "Отправить"))
+                assert "устарел" in stale.text
+                async with isolated.connect() as db:
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(messages)) == 2
+
+                denied, = await client.send("vpn:admin:expense_new")
+                assert denied.show_alert
+                _, finance = await client.send("vpn:admin:finance:day", user=ADMIN)
+                await client.send(button(finance, "Добавить расход"), user=ADMIN)
+                await reply("-", 106, ADMIN)
+                invalid, = await reply("0", 107, ADMIN)
+                assert "Неверное" in invalid.text
+                await reply("1250.50", 108, ADMIN)
+                preview, = await reply("Аренда сервера", 109, ADMIN)
+                save = button(preview, "Сохранить")
+                async with isolated.connect() as db:
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(expenses)) == 0
+                _, denied = await client.send(
+                    save.replace("admin:dsave", "ticket_dsave"), user=ADMIN,
+                )
+                assert "устарел" in denied.text
+                _, recorded = await client.send(save, user=ADMIN)
+                assert "записан" in recorded.text
+                await client.send(save, user=ADMIN)
+                async with isolated.connect() as db:
+                    expense = (await db.execute(sa.select(expenses))).mappings().one()
+                    assert expense["amount_kopecks"] == 125050
+                    assert expense["description"] == "Аренда сервера"
         finally:
             try:
                 async with engine.begin() as db:

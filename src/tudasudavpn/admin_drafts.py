@@ -21,7 +21,7 @@ drafts = sa.Table(
     sa.CheckConstraint(
         "kind IN ('plan_new','plan_edit','plan_rub','user_search','broadcast',"
         "'grant','node_edit','promo_new','promo_state','ref_rule','notice',"
-        "'trial_rule','content','ticket_reply')",
+        "'trial_rule','content','ticket_reply','customer_open','customer_reply','expense')",
         name="ck_admin_draft_kind",
     ),
 )
