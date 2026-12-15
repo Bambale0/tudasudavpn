@@ -21,6 +21,7 @@ class RemoteCredential(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key_id: UUID
     secret: SecretStr
+    expires_at: int = Field(strict=True, ge=1, le=253402300799)
 
 
 class Desired(BaseModel):
@@ -55,17 +56,20 @@ class ControlClient:
 def tick(control: ControlClient, state: NodeState, backend: NodeBackend) -> None:
     try:
         snapshot = control.fetch()
-    except httpx.TransportError:
-        # Keep the last durable state if the control service is unreachable.
+        if snapshot is not None:
+            desired = tuple(
+                Credential(c.key_id, UUID(c.secret.get_secret_value()), c.expires_at)
+                for c in snapshot.credentials
+            )
+            if not state.save(snapshot.revision, desired):
+                raise NodeError("Central revision older than local revision")
+    except (httpx.HTTPError, ValueError, NodeError):
+        # Apply expiration from trusted local state even if the remote state is invalid.
         state.apply(backend)
         raise
     if snapshot is None:
+        state.apply(backend)
         return
-    desired = tuple(
-        Credential(c.key_id, UUID(c.secret.get_secret_value())) for c in snapshot.credentials
-    )
-    if not state.save(snapshot.revision, desired):
-        raise NodeError("Central revision older than local revision")
     revision = state.apply(backend)
     if revision != snapshot.revision:
         raise NodeError("Applied revision changed during synchronization")

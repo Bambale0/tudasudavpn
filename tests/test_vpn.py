@@ -28,7 +28,7 @@ class FakeBackend:
 
 def test_provision_is_idempotent():
     node = FakeBackend()
-    key = Credential(uuid4(), uuid4())
+    key = Credential(uuid4(), uuid4(), 4102444800)
     reconcile(node, (key,))
     reconcile(node, (key,))
     assert node.actions == ["add"]
@@ -37,8 +37,8 @@ def test_provision_is_idempotent():
 
 def test_rotate_and_revoke():
     node = FakeBackend()
-    first = Credential(uuid4(), uuid4())
-    second = Credential(first.key_id, uuid4())
+    first = Credential(uuid4(), uuid4(), 4102444800)
+    second = Credential(first.key_id, uuid4(), 4102444800)
     reconcile(node, (first,))
     reconcile(node, (second,))
     assert node.users == {second.email: second.secret}
@@ -56,9 +56,9 @@ def test_unmanaged_user_fails_closed():
 
 def test_duplicate_credential_rejected():
     node = FakeBackend()
-    key = Credential(uuid4(), uuid4())
+    key = Credential(uuid4(), uuid4(), 4102444800)
     with pytest.raises(ValueError):
-        reconcile(node, (key, Credential(uuid4(), key.secret)))
+        reconcile(node, (key, Credential(uuid4(), key.secret, 4102444800)))
     assert not node.actions
 
 
@@ -66,7 +66,7 @@ def test_durable_retry_and_restart(tmp_path):
     path = tmp_path / "state.db"
     state = NodeState(path)
     node = FakeBackend()
-    key = Credential(uuid4(), uuid4())
+    key = Credential(uuid4(), uuid4(), 4102444800)
     assert state.save(1, (key,))
     node.fail = True
     with pytest.raises(NodeError):
@@ -83,7 +83,7 @@ def test_durable_retry_and_restart(tmp_path):
 def test_revision_and_uninitialized_state(tmp_path):
     state = NodeState(tmp_path / "state.db")
     node = FakeBackend()
-    key = Credential(uuid4(), uuid4())
+    key = Credential(uuid4(), uuid4(), 4102444800)
     node.users[key.email] = key.secret
     assert state.apply(node) is None
     assert node.users
@@ -96,5 +96,5 @@ def test_revision_and_uninitialized_state(tmp_path):
 
 
 def test_secrets_not_in_repr():
-    key = Credential(uuid4(), uuid4())
+    key = Credential(uuid4(), uuid4(), 4102444800)
     assert str(key.secret) not in repr(key)

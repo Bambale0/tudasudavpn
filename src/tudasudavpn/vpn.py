@@ -9,6 +9,11 @@ from uuid import UUID
 class Credential:
     key_id: UUID
     secret: UUID = field(repr=False)
+    expires_at: int
+
+    def __post_init__(self) -> None:
+        if type(self.expires_at) is not int or not 1 <= self.expires_at <= 253402300799:
+            raise ValueError("Invalid credential expiration (UTC Unix seconds)")
 
     @property
     def email(self) -> str:

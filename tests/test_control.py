@@ -40,7 +40,7 @@ def test_cross_node_access_and_initial_snapshot(store):
 
 def test_publish_ack_and_encryption(store):
     reg = store.register()
-    key = Credential(uuid4(), uuid4())
+    key = Credential(uuid4(), uuid4(), 4102444800)
     assert store.publish(reg.node_id, 0, (key,)) == 1
     assert store.publish(reg.node_id, 1, (key,)) == 1
     client = TestClient(create_app(store))
@@ -72,7 +72,7 @@ def test_concurrent_publish_compare_and_swap(store):
 
     def publish(_):
         try:
-            return store.publish(reg.node_id, 0, (Credential(uuid4(), uuid4()),))
+            return store.publish(reg.node_id, 0, (Credential(uuid4(), uuid4(), 4102444800),))
         except RevisionConflict:
             return "conflict"
 
@@ -80,3 +80,33 @@ def test_concurrent_publish_compare_and_swap(store):
         results = list(pool.map(publish, range(2)))
     assert results.count(1) == 1
     assert results.count("conflict") == 1
+
+
+def test_rotation_and_revocation(store):
+    reg = store.register()
+    client = TestClient(create_app(store))
+    path = f"/v1/nodes/{reg.node_id}"
+    fresh = store.rotate_token(reg.node_id)
+    assert fresh.token != reg.token
+    assert client.get(path + "/desired", headers=auth(reg.token)).status_code == 401
+    assert client.get(path + "/desired", headers=auth(fresh.token)).status_code == 204
+    store.revoke_token(reg.node_id)
+    store.revoke_token(reg.node_id)
+    assert client.get(path + "/desired", headers=auth(fresh.token)).status_code == 401
+    assert client.post(path + "/ack", headers=auth(fresh.token), json={"revision": 1}
+                       ).status_code == 401
+    with store.engine.connect() as db:
+        actions = db.execute(sa.select(events.c.action).where(
+            events.c.node_id == reg.node_id,
+        ).order_by(events.c.id)).scalars().all()
+        assert actions == ["register", "rotate_token", "revoke_token"]
+
+
+def test_expiry_change_creates_revision(store):
+    reg = store.register()
+    key = Credential(uuid4(), uuid4(), 4102444800)
+    store.publish(reg.node_id, 0, (key,))
+    extended = Credential(key.key_id, key.secret, 4102444900)
+    assert store.publish(reg.node_id, 1, (extended,)) == 2
+    snapshot = store.fetch(reg.node_id, reg.token)
+    assert snapshot.credentials == (extended,)

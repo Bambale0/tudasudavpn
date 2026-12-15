@@ -10,7 +10,7 @@ from tudasudavpn.xray import XrayBackend
 
 def test_list_parses_typed_account():
     node = XrayBackend("xray", 8080, "managed")
-    key = Credential(uuid4(), uuid4())
+    key = Credential(uuid4(), uuid4(), 4102444800)
     payload = {"users": [{"email": key.email, "account": {
         "_TypedMessage_": "xray.proxy.vless.Account", "id": str(key.secret),
         "flow": "xtls-rprx-vision",
@@ -29,7 +29,7 @@ def test_bad_observation_fails_closed(payload):
 
 def test_zero_exit_does_not_confirm_add():
     node = XrayBackend("xray", 8080, "managed")
-    key = Credential(uuid4(), uuid4())
+    key = Credential(uuid4(), uuid4(), 4102444800)
     with patch.object(XrayBackend, "_run", side_effect=["Added 0 user(s) in total.", "{}"]):
         with pytest.raises(NodeError, match="confirm"):
             node.add(key)
