@@ -30,11 +30,14 @@ python -m tudasudavpn.bot
   published tariff, and active subscription counts, plus the full tariff catalog.
   Every admin button checks the allowlist again.
 
-The database starts with an empty catalog. Set `name`, `duration_days`, and
-`price_stars` on rows in `vpn_plans`. Set `published` to true to show a plan to
-users. Store the support contact in `bot_settings` with the key `support_contact`.
-The catalog is informational. Payment, tariff editing in Telegram, and VPN
-provisioning belong to later roadmap stages.
+The database starts with an empty catalog. In /admin, open tariff management.
+Create a hidden tariff using the displayed /plan_create command; open its card
+to edit name, duration and Stars price using /plan_edit with the current revision.
+Publish or hide from the card with confirmation. Hiding preserves existing
+subscriptions and historical data. Duplicate creation updates and stale edits
+cannot create duplicate tariffs or overwrite a newer revision; changes are audited.
+The catalog is informational: payment and automatic provisioning remain disabled.
+Store the support contact in bot_settings with the key support_contact.
 
 The subscription menu reads the current `vpn_subscriptions` row for the caller.
 It shows the saved plan name and expiry. To enable config and QR delivery for

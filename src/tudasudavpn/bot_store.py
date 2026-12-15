@@ -1,8 +1,8 @@
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 metadata = sa.MetaData()
@@ -20,9 +20,25 @@ plans = sa.Table(
     sa.Column("duration_days", sa.Integer(), nullable=False),
     sa.Column("price_stars", sa.Integer(), nullable=False),
     sa.Column("published", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.Column("revision", sa.BigInteger(), nullable=False, server_default="1"),
+    sa.Column("creation_request", sa.String(64)),
+    sa.UniqueConstraint("creation_request", name="uq_vpn_plans_creation_request"),
+    sa.CheckConstraint("revision > 0", name="ck_vpn_plan_revision"),
     sa.CheckConstraint("length(btrim(name)) > 0", name="ck_vpn_plan_name"),
     sa.CheckConstraint("duration_days > 0 AND price_stars > 0", name="ck_vpn_plan_terms"),
 )
+plan_events = sa.Table(
+    "plan_events", metadata,
+    sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),
+    sa.Column("plan_id", sa.ForeignKey(plans.c.id), nullable=False),
+    sa.Column("actor_id", sa.BigInteger(), nullable=False),
+    sa.Column("action", sa.String(32), nullable=False),
+    sa.Column("details", JSONB(), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+)
+sa.Index("ix_plan_events_plan_id", plan_events.c.plan_id)
+
 subscriptions = sa.Table(
     "vpn_subscriptions", metadata,
     sa.Column("user_id", sa.ForeignKey(users.c.id), primary_key=True, autoincrement=False),
@@ -44,6 +60,34 @@ class Plan:
     duration_days: int
     price_stars: int
     published: bool
+    id: int
+    revision: int
+
+
+@dataclass(frozen=True)
+class PlanTerms:
+    name: str
+    duration_days: int
+    price_stars: int
+
+    def __post_init__(self) -> None:
+        if not (1 <= len(self.name) <= 100 and self.name == self.name.strip()
+                and self.name.isprintable() and "|" not in self.name):
+            raise ValueError("Invalid name")
+        for value in (self.duration_days, self.price_stars):
+            if type(value) is not int or not 1 <= value <= 2147483647:
+                raise ValueError("Invalid plan terms")
+
+
+class PlanConflict(Exception):
+    """Selected tariff changed or no longer exists."""
+
+
+def plan_columns():
+    return (
+        plans.c.name, plans.c.duration_days, plans.c.price_stars,
+        plans.c.published, plans.c.id, plans.c.revision,
+    )
 
 
 @dataclass(frozen=True)
@@ -75,13 +119,74 @@ class BotStore:
             await connection.execute(statement)
 
     async def list_plans(self, offset: int, limit: int, *, include_hidden: bool) -> list[Plan]:
-        query = sa.select(
-            plans.c.name, plans.c.duration_days, plans.c.price_stars, plans.c.published,
-        ).order_by(plans.c.id).offset(offset).limit(limit)
+        query = sa.select(*plan_columns()).order_by(plans.c.id).offset(offset).limit(limit)
         if not include_hidden:
             query = query.where(plans.c.published)
         async with self.engine.connect() as connection:
             return [Plan(*row) for row in await connection.execute(query)]
+
+    async def plan(self, plan_id: int) -> Plan | None:
+        async with self.engine.connect() as connection:
+            row = (await connection.execute(
+                sa.select(*plan_columns()).where(plans.c.id == plan_id)
+            )).one_or_none()
+        return Plan(*row) if row else None
+
+    async def create_plan(self, actor_id: int, message_id: int, terms: PlanTerms) -> Plan:
+        request = f"{actor_id}:{message_id}"
+        async with self.engine.begin() as connection:
+            statement = insert(plans).values(
+                **asdict(terms), creation_request=request,
+            ).on_conflict_do_nothing(
+                index_elements=[plans.c.creation_request],
+            ).returning(*plan_columns())
+            row = (await connection.execute(statement)).one_or_none()
+            if row is None:
+                row = (await connection.execute(
+                    sa.select(*plan_columns()).where(plans.c.creation_request == request)
+                )).one()
+                return Plan(*row)
+            result = Plan(*row)
+            await connection.execute(plan_events.insert().values(
+                plan_id=result.id, actor_id=actor_id, action="create",
+                details={"after": asdict(result)},
+            ))
+            return result
+
+    async def _change_plan(
+        self, actor_id: int, plan_id: int, revision: int, action: str, values: dict,
+    ) -> Plan:
+        async with self.engine.begin() as connection:
+            row = (await connection.execute(
+                sa.select(*plan_columns()).where(plans.c.id == plan_id).with_for_update()
+            )).one_or_none()
+            if row is None or row.revision != revision:
+                raise PlanConflict
+            before = Plan(*row)
+            if all(getattr(before, field) == value for field, value in values.items()):
+                return before
+            statement = plans.update().where(plans.c.id == plan_id).values(
+                **values, revision=revision + 1,
+            ).returning(*plan_columns())
+            after = Plan(*(await connection.execute(statement)).one())
+            await connection.execute(plan_events.insert().values(
+                plan_id=plan_id, actor_id=actor_id, action=action,
+                details={"before": asdict(before), "after": asdict(after)},
+            ))
+            return after
+
+    async def edit_plan(
+        self, actor_id: int, plan_id: int, revision: int, terms: PlanTerms,
+    ) -> Plan:
+        return await self._change_plan(actor_id, plan_id, revision, "edit", asdict(terms))
+
+    async def set_plan_visibility(
+        self, actor_id: int, plan_id: int, revision: int, published: bool,
+    ) -> Plan:
+        return await self._change_plan(
+            actor_id, plan_id, revision, "publish" if published else "hide",
+            {"published": published},
+        )
 
     async def subscription(self, user_id: int) -> Subscription | None:
         query = sa.select(
