@@ -856,7 +856,8 @@ def build_router(
             )
 
     @router.callback_query(F.data.regexp(
-        r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|news|news:on|news:off|"
+        r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|"
+        r"news|news:on|news:off|"
         r"referral|admin:referrals:[0-9]{1,9}|admin:ref[pc]:[0-9]{1,16}:[0-9a-f]{32}|"
         r"sub_link|sub_link_(?:rotate|confirm):[0-9]{1,19}|"
         r"key_(?:reissue|confirm):[0-9]{1,19}|"
