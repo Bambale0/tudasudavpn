@@ -13,6 +13,7 @@ from tudasudavpn.fulfillment import metadata as fulfillment_metadata
 from tudasudavpn.notices import rules
 from tudasudavpn.payments import orders
 from tudasudavpn.promotions import promotions
+from tudasudavpn.referrals import awards
 from tudasudavpn.subscription_links import links
 from tudasudavpn.support import tickets
 from tudasudavpn.trials import trials
@@ -26,6 +27,7 @@ assert tickets.metadata is bot_metadata
 assert content_items.metadata is bot_metadata
 assert links.metadata is bot_metadata
 assert promotions.metadata is bot_metadata
+assert awards.metadata is bot_metadata
 metadata = [control_metadata, bot_metadata, fulfillment_metadata]
 
 url = os.environ["DATABASE_URL"]

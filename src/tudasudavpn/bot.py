@@ -34,6 +34,7 @@ from tudasudavpn.node_admin import NodeAdmin, NodeConflict
 from tudasudavpn.notices import LABELS, NoticeConflict, Notices
 from tudasudavpn.payments import pending_fulfillment
 from tudasudavpn.promotions import PromoTerms, Promotions
+from tudasudavpn.referrals import ReferralConflict, Referrals, parse_referral
 from tudasudavpn.reissues import ReissueConflict, Reissues
 from tudasudavpn.subscription_links import LinkConflict, SubscriptionLinks
 from tudasudavpn.support import Support, TicketConflict
@@ -68,6 +69,7 @@ ADMIN_MENU = keyboard(
     ("Пробный доступ", "admin:trial"),
     ("Финансы", "admin:finance:day"),
     ("Промокоды", "admin:promos"),
+    ("Партнёрская программа", "admin:referrals:0"),
     ("Обращения", "admin:tickets:0"),
     ("Редактор бота", "admin:content"),
     HOME,
@@ -128,6 +130,9 @@ def build_router(
         ]
         if rule is not None and rule["enabled"]:
             buttons.append(("Пробный доступ", "trial"))
+        referral_rule = await Referrals(store.engine).rule()
+        if referral_rule and referral_rule["enabled"] and user_id not in settings.admin_ids:
+            buttons.append(("Пригласить друга", "referral"))
         if value_or(content, "faq"):
             buttons.append((value_or(content, "faq_button", "Частые вопросы"), "faq"))
         text = value_or(content, "welcome", WELCOME)
@@ -150,6 +155,10 @@ def build_router(
     async def start(message: Message) -> None:
         actor = message.from_user
         if actor is not None and is_private(message, actor.id):
+            args = (message.text or "").split(maxsplit=1)
+            code = parse_referral(args[1]) if len(args) == 2 else None
+            if code:
+                await Referrals(store.engine).register(actor.id, code, settings.admin_ids)
             await show_home(message, actor.id)
 
     @router.message(Command("admin"))
@@ -161,6 +170,64 @@ def build_router(
             await message.answer("Доступ запрещён.")
             return
         await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+
+    async def show_referrals(message: Message, offset: int = 0):
+        service = Referrals(store.engine)
+        rule = await service.rule()
+        revision = rule["revision"] if rule else 0
+        invited, approved, delivered, refunded = await service.stats(None)
+        state = "включена" if rule and rule["enabled"] else "выключена"
+        lines = [
+            f"Партнёрская программа: {state}",
+            f"Приглашено: {invited} · одобрено: {approved} · выдано: {delivered}",
+            f"Возврат по бонусному заказу: {refunded} (ручная проверка)",
+            f"/ref_config {revision} on ID_тарифа Дни_бонуса Дни_ожидания",
+            f"/ref_config {revision} off",
+            "Настройки применяются к новым приглашениям.",
+            "Бонусные заявки требуют подтверждения.",
+        ]
+        if rule and rule["enabled"]:
+            lines.append(
+                f"Бонус: {rule['bonus_days']} дн. · ожидание: {rule['hold_days']} дн."
+            )
+        rows = await service.candidates(offset, PAGE_SIZE + 1)
+        buttons = []
+        for row in rows[:PAGE_SIZE]:
+            invitee, order = row["invitee_id"], row["order_id"].hex
+            buttons.append((
+                f"{invitee} → {row['inviter_id']} · +{row['bonus_days']} дн.",
+                f"admin:refp:{invitee}:{order}",
+            ))
+        if offset:
+            buttons.append(("Назад", f"admin:referrals:{max(0, offset - PAGE_SIZE)}"))
+        if len(rows) > PAGE_SIZE:
+            buttons.append(("Далее", f"admin:referrals:{offset + PAGE_SIZE}"))
+        buttons.append(ADMIN_HOME)
+        await message.answer("\n".join(lines), reply_markup=keyboard(*buttons))
+
+    @router.message(Command("ref_config"))
+    async def configure_referrals(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            _, revision, state, *terms = (message.text or "").split()
+            version = 0 if revision == "0" else positive_id(revision)
+            if state == "on" and len(terms) == 3:
+                plan, days = map(positive_id, terms[:2])
+                hold = 0 if terms[2] == "0" else positive_id(terms[2])
+                await Referrals(store.engine).configure(actor.id, version, True, plan, days, hold)
+            elif state == "off" and not terms:
+                await Referrals(store.engine).configure(actor.id, version, False)
+            else:
+                raise ValueError
+        except (ValueError, ReferralConflict):
+            await message.answer("Настройки не сохранены. Откройте актуальную карточку.")
+            return
+        await show_referrals(message)
 
     def broadcasts() -> Broadcasts:
         return Broadcasts(store.engine)
@@ -790,6 +857,7 @@ def build_router(
 
     @router.callback_query(F.data.regexp(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|news|news:on|news:off|"
+        r"referral|admin:referrals:[0-9]{1,9}|admin:ref[pc]:[0-9]{1,16}:[0-9a-f]{32}|"
         r"sub_link|sub_link_(?:rotate|confirm):[0-9]{1,19}|"
         r"key_(?:reissue|confirm):[0-9]{1,19}|"
         r"admin|admin:overview|admin:promos|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
@@ -824,6 +892,46 @@ def build_router(
             await show_home(message, user_id)
         elif action == "admin":
             await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+        elif action == "referral":
+            service = Referrals(store.engine)
+            await store.register(user_id)
+            invited, approved, delivered, _ = await service.stats(user_id)
+            text = (f"Приглашено: {invited}\nОдобрено бонусов: {approved}\n"
+                    f"Выдано бонусов: {delivered}")
+            try:
+                code = await service.code(user_id, settings.admin_ids)
+                bot_user = await callback.bot.get_me()
+                if not bot_user.username:
+                    raise ReferralConflict
+                text += f"\n\nhttps://t.me/{bot_user.username}?start=r_{code}"
+                text += "\nБонус после оплаты и проверки заказа приглашённого друга."
+            except ReferralConflict:
+                text += "\nНовые приглашения сейчас недоступны."
+            await message.answer(text, reply_markup=keyboard(HOME), parse_mode=None)
+        elif action.startswith("admin:referrals:"):
+            await show_referrals(message, int(action.rsplit(":", 1)[1]))
+        elif action.startswith(("admin:refp:", "admin:refc:")):
+            _, mode, raw_id, raw_order = action.split(":")
+            if mode == "refp":
+                await message.answer(
+                    f"Одобрить бонус за пользователя {raw_id}?\n"
+                    "Условия заказа проверяются повторно. Деньги не начисляются.",
+                    reply_markup=keyboard(
+                        ("Подтвердить", f"admin:refc:{raw_id}:{raw_order}"),
+                        ("Отмена", "admin:referrals:0"),
+                    ),
+                )
+            else:
+                try:
+                    await Referrals(store.engine).approve(
+                        user_id, int(raw_id), UUID(hex=raw_order), settings.admin_ids,
+                    )
+                    await message.answer(
+                        "Бонус поставлен в очередь. Выдача после проверки платежа и узла.",
+                        reply_markup=keyboard(("Партнёрская программа", "admin:referrals:0")),
+                    )
+                except ReferralConflict:
+                    await message.answer("Заказ не подходит или бонус уже обработан.")
         elif action == "admin:promos":
             recent = await Promotions(store.engine).recent()
             lines = [

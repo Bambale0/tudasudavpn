@@ -132,6 +132,12 @@ def test_admin_checks_every_entry_point():
                            f"vpn:admin:bcstop:{uuid4().hex}"):
                 denied, = await client.send(action)
                 assert denied.show_alert
+            denied, = await client.send("/ref_config 0 on 1 7 14")
+            assert denied.text == "Доступ запрещён."
+            denied, = await client.send("vpn:admin:referrals:0")
+            assert denied.show_alert
+            denied, = await client.send(f"vpn:admin:refc:123:{uuid4().hex}")
+            assert denied.show_alert
             denied, = await client.send("/user 123")
             assert denied.text == "Доступ запрещён."
             store.overview.assert_not_awaited()

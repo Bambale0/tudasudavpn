@@ -17,6 +17,7 @@ from tudasudavpn.bot_store import key_reissues, pending_key_reissue, subscriptio
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import Billing, billing_from_env, orders, outbox
+from tudasudavpn.referrals import awards, qualified_order
 from tudasudavpn.trials import has_access_history, trials
 from tudasudavpn.vpn import Credential
 
@@ -279,7 +280,35 @@ class Fulfillment:
         return node_id, new_revision
 
     def process_manual(self, grant_id: UUID) -> str:
+        # A partner bonus is not an ordinary free grant. Reverify its source
+        # payment before preparing and finalizing; never hold locks over HTTP.
+        with self.engine.connect() as db:
+            source = db.execute(sa.select(
+                awards.c.order_id, orders.c.provider_id, orders.c.amount_kopecks,
+            ).join(orders, orders.c.id == awards.c.order_id).where(
+                awards.c.grant_id == grant_id,
+            )).one_or_none()
+        verified = False
+        if source is not None:
+            if self.billing is None:
+                return "payments_disabled"
+            if source.provider_id is not None:
+                payment = self.billing.provider.get(source.provider_id)
+                verified = (
+                    payment.id == source.provider_id and payment.order_id == source.order_id
+                    and payment.amount == source.amount_kopecks and payment.test
+                    and payment.paid and payment.status == "succeeded" and not payment.refunded
+                )
         with self.engine.begin() as db:
+            if source is not None:
+                db.execute(sa.select(orders.c.id).where(
+                    orders.c.id == source.order_id,
+                ).with_for_update()).scalar_one()
+                verified = verified and bool(db.scalar(sa.select(sa.exists(
+                    sa.select(1).select_from(orders.join(outbox)).where(
+                        orders.c.id == source.order_id, qualified_order(),
+                    )
+                ))))
             job = db.execute(sa.select(grants).where(
                 grants.c.id == grant_id,
             ).with_for_update()).mappings().one_or_none()
@@ -300,6 +329,8 @@ class Fulfillment:
                 return "review"
             if customer["blocked"]:
                 return review("customer_blocked")
+            if source is not None and not verified:
+                return review("referral_payment_requires_review")
             if db.scalar(sa.select(pending_key_reissue(user_id))):
                 return "waiting_key_reissue"
             if db.scalar(sa.select(prepared_trial(user_id))):
