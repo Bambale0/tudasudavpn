@@ -24,3 +24,11 @@ remain follow-up work. No deployment or real payments are enabled here.
 
 Audience preview creation and draft consumption share one transaction. If a
 Telegram response is lost, the saved campaign remains visible under Broadcasts.
+
+Manual issuance now opens a paginated tariff selector from a customer card,
+then accepts a custom duration or '-' for the displayed plan duration. The
+ordinary grant preview/confirmation and node ACK path are reused. The selected
+plan revision is checked when materializing the grant, and repeated replies
+cannot duplicate the draft. Server settings open label and capacity prompts
+with a preview; the audited node setting update and wizard consumption commit
+in one transaction. Existing /grant and /node_edit commands still work.

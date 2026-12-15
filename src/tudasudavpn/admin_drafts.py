@@ -19,7 +19,8 @@ drafts = sa.Table(
     sa.Column("prompt_id", sa.BigInteger()),
     sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
     sa.CheckConstraint(
-        "kind IN ('plan_new','plan_edit','plan_rub','user_search','broadcast')",
+        "kind IN ('plan_new','plan_edit','plan_rub','user_search','broadcast',"
+        "'grant','node_edit')",
         name="ck_admin_draft_kind",
     ),
 )
@@ -56,6 +57,13 @@ class AdminDrafts:
             ).values(prompt_id=prompt_id).returning(drafts.c.id))
             if result.scalar_one_or_none() is None:
                 raise DraftConflict
+
+    async def read(self, actor: int, draft_id: UUID, step: str):
+        async with self.engine.connect() as db:
+            return (await db.execute(sa.select(drafts).where(
+                drafts.c.actor_id == actor, drafts.c.id == draft_id,
+                drafts.c.step == step, drafts.c.expires_at > sa.func.now(),
+            ))).mappings().one_or_none()
 
     async def read_reply(self, actor: int, prompt_id: int):
         async with self.engine.connect() as db:

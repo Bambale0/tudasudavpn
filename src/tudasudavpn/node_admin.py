@@ -6,7 +6,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tudasudavpn.control_store import ControlStore, nodes, settings_events
 from tudasudavpn.fulfillment import assignments
@@ -140,34 +140,42 @@ class NodeAdmin:
 
     async def edit(
         self, actor: int, node_id: UUID, revision: int, label: str, capacity: int | None,
+        *, db: AsyncConnection | None = None,
     ) -> int:
         if not (1 <= len(label) <= 80 and label == label.strip() and label.isprintable()):
             raise ValueError("Invalid node label")
         if capacity is not None and (type(capacity) is not int or not 1 <= capacity <= 2147483647):
             raise ValueError("Invalid capacity")
-        return await self._change(actor, node_id, revision, {"label": label, "capacity": capacity})
+        return await self._change(
+            actor, node_id, revision, {"label": label, "capacity": capacity}, db=db,
+        )
 
     async def maintenance(self, actor: int, node_id: UUID, revision: int, enabled: bool) -> int:
         if type(enabled) is not bool:
             raise ValueError("Invalid maintenance mode")
         return await self._change(actor, node_id, revision, {"maintenance": enabled})
 
-    async def _change(self, actor: int, node_id: UUID, revision: int, values: dict) -> int:
-        async with self.engine.begin() as db:
-            row = (await db.execute(sa.select(
-                nodes.c.admin_revision, nodes.c.label, nodes.c.capacity, nodes.c.maintenance,
-            ).where(nodes.c.id == node_id).with_for_update())).mappings().one_or_none()
-            if row is None or row["admin_revision"] != revision:
-                raise NodeConflict
-            before = {key: row[key] for key in values}
-            if before == values:
-                return revision
-            next_revision = revision + 1
-            await db.execute(nodes.update().where(nodes.c.id == node_id).values(
-                **values, admin_revision=next_revision,
-            ))
-            await db.execute(settings_events.insert().values(
-                node_id=node_id, actor_id=actor, revision=next_revision,
-                details={"before": before, "after": values},
-            ))
-            return next_revision
+    async def _change(
+        self, actor: int, node_id: UUID, revision: int, values: dict,
+        *, db: AsyncConnection | None = None,
+    ) -> int:
+        if db is None:
+            async with self.engine.begin() as connection:
+                return await self._change(actor, node_id, revision, values, db=connection)
+        row = (await db.execute(sa.select(
+            nodes.c.admin_revision, nodes.c.label, nodes.c.capacity, nodes.c.maintenance,
+        ).where(nodes.c.id == node_id).with_for_update())).mappings().one_or_none()
+        if row is None or row["admin_revision"] != revision:
+            raise NodeConflict
+        before = {key: row[key] for key in values}
+        if before == values:
+            return revision
+        next_revision = revision + 1
+        await db.execute(nodes.update().where(nodes.c.id == node_id).values(
+            **values, admin_revision=next_revision,
+        ))
+        await db.execute(settings_events.insert().values(
+            node_id=node_id, actor_id=actor, revision=next_revision,
+            details={"before": before, "after": values},
+        ))
+        return next_revision
