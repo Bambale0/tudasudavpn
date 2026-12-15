@@ -9,8 +9,22 @@ Stars). The authenticated web service must resolve the customer identity on the
 server, then call Billing.create_order with a stable request UUID, customer ID,
 plan ID/revision and trusted HTTPS return URL. It must not expose arbitrary
 customer IDs or return URLs to browser input. Call reconcile to create/read
-the payment; redirect only to the verified provider's checkout URL. No public
-checkout endpoint exists yet.
+the payment; redirect only to the verified provider's checkout URL.
+
+Run the independent storefront with
+`uvicorn tudasudavpn.checkout:app_factory --factory --no-access-log`.
+It creates one order per signed purchase intent and sends the customer to the
+YooKassa-hosted checkout. The browser does not supply a trusted identity,
+price or return URL. Order status comes from the payment service, never from
+the browser's return URL. A Telegram bot contains no links to the RUB checkout.
+
+Set `CHECKOUT_ORIGIN` to the public HTTPS origin and register its
+`/auth/telegram/callback` URL with BotFather. Put the Telegram Login client ID,
+client secret and a random session secret generated with at least 32 bytes
+of entropy in the protected environment. Keep the default RS256 signing
+algorithm. Serve the storefront behind a TLS proxy with request size and
+rate limits and redact the OAuth callback query from proxy logs. Keep the
+payment worker active so an ambiguous provider timeout can recover.
 
 Test shop only: set YOOKASSA_TEST_ENABLED=1, YOOKASSA_SHOP_ID and
 YOOKASSA_SECRET_KEY in the protected environment. The adapter rejects non-test-prefixed secrets before sending requests and

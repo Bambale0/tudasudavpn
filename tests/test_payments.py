@@ -1,16 +1,29 @@
 import json
 import os
+import re
+import time
+from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
 import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
+from joserfc import jwt
+from joserfc.jwk import RSAKey
 
 from tudasudavpn.bot import parse_rub
 from tudasudavpn.bot_store import metadata, plans, users
+from tudasudavpn.checkout import (
+    TELEGRAM_ISSUER,
+    CheckoutSettings,
+    telegram_login,
+)
+from tudasudavpn.checkout import create_app as checkout_app
 from tudasudavpn.payment_api import create_app
 from tudasudavpn.payments import (
     Billing,
@@ -204,3 +217,79 @@ def test_wrong_provider_order_rejected_on_reconciliation(setup):
     assert billing.order(order_id)["status"] == "pending"
     with billing.engine.connect() as db:
         assert db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 0
+
+
+def test_hosted_checkout_binds_provider_order_to_verified_telegram_user(setup):
+    billing, gateway, _, plan_id = setup
+    settings = CheckoutSettings("https://store.example.invalid", "x" * 48, "99", "synthetic")
+    login = telegram_login(settings)
+    key = RSAKey.generate_key(parameters={"kid": "test-key"})
+    claim = {"user": 123, "nonce": None, "challenge": None}
+
+    def telegram(request):
+        assert request.url.host == "oauth.telegram.org"
+        if request.url.path == "/.well-known/jwks.json":
+            return httpx.Response(200, json={"keys": [key.as_dict()]})
+        assert request.url.path == "/token" and request.method == "POST"
+        assert request.headers["Authorization"].startswith("Basic ")
+        data = parse_qs(request.content.decode())
+        assert data["redirect_uri"] == [f"{settings.origin}/auth/telegram/callback"]
+        hashed = sha256(data["code_verifier"][0].encode()).digest()
+        assert urlsafe_b64encode(hashed).decode().rstrip("=") == claim["challenge"]
+        now = int(time.time())
+        token = jwt.encode({"alg": "RS256", "kid": "test-key"}, {
+            "iss": TELEGRAM_ISSUER, "aud": settings.telegram_client_id, "sub": "synthetic",
+            "iat": now, "exp": now + 60, "nonce": claim["nonce"], "id": claim["user"],
+        }, key)
+        return httpx.Response(200, json={"id_token": token, "access_token": "unused",
+                                        "token_type": "Bearer"})
+
+    login.client_kwargs["transport"] = httpx.MockTransport(telegram)
+    app = checkout_app(billing, settings, login)
+
+    def sign_in(client, user_id, *, break_nonce=False):
+        start = client.get("/auth/telegram")
+        query = parse_qs(urlsplit(start.headers["location"]).query)
+        assert query["code_challenge_method"] == ["S256"]
+        cookie = start.headers["set-cookie"]
+        assert all(flag in cookie for flag in ("Secure", "httponly", "samesite=lax"))
+        claim.update(user=user_id, nonce="invalid" if break_nonce else query["nonce"][0],
+                     challenge=query["code_challenge"][0])
+        return client.get("/auth/telegram/callback", params={"state": query["state"][0],
+                                                            "code": "synthetic"})
+
+    customer = TestClient(app, base_url=settings.origin, follow_redirects=False)
+    assert customer.post("/orders", data={"intent": "forged"}).status_code == 401
+    assert sign_in(customer, 123, break_nonce=True).status_code == 400
+    assert sign_in(customer, 123).status_code == 303
+    catalog = customer.get("/")
+    assert catalog.headers["cache-control"] == "no-store"
+    intent, = re.findall(r'name="intent" value="([^"]+)"', catalog.text)
+    assert customer.post("/orders", data={"intent": intent + "tampered"}).status_code == 403
+    response = customer.post("/orders", data={"intent": intent, "user_id": 456, "amount": "1.00"})
+    assert response.status_code == 303
+    assert response.headers["location"] == "https://checkout.example.invalid"
+    payment_order_id, = gateway.keys
+    again = customer.post("/orders", data={"intent": intent})
+    assert again.headers["location"] == response.headers["location"]
+    assert gateway.keys == [payment_order_id]
+    with billing.engine.connect() as db:
+        order = db.execute(sa.select(orders).where(
+            orders.c.return_url == f"{settings.origin}/orders/{payment_order_id}",
+        )).mappings().one()
+        assert (order["user_id"], order["plan_id"], order["amount_kopecks"]) == (
+            123, plan_id, 99000,
+        )
+    assert "Ожидаем подтверждения" in customer.get(f"/orders/{payment_order_id}").text
+
+    other = TestClient(app, base_url=settings.origin, follow_redirects=False)
+    assert sign_in(other, 456).status_code == 303
+    assert other.get(f"/orders/{payment_order_id}").status_code == 404
+    assert other.post("/orders", data={"intent": intent}).status_code == 403
+
+    gateway.status = "succeeded"
+    billing.verify_notification(gateway.id)
+    assert "Оплата подтверждена" in customer.get(f"/orders/{payment_order_id}").text
+    gateway.refunded = "990.00"
+    billing.verify_notification(gateway.id)
+    assert "Платёж полностью возвращён" in customer.get(f"/orders/{payment_order_id}").text
