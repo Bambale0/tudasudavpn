@@ -1,0 +1,79 @@
+"""Editable copy and a bot-specific welcome photo."""
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from tudasudavpn.bot_store import metadata
+
+WELCOME = "tuda suda VPN"
+INSTRUCTIONS = (
+    "Установите клиент с поддержкой VLESS на телефон или компьютер. "
+    "В разделе «Моя подписка» скачайте конфигурацию и импортируйте ссылку "
+    "из файла в клиент. Если клиент умеет сканировать QR, откройте код "
+    "на другом устройстве и отсканируйте его. Затем включите соединение."
+)
+LABELS = {
+    "welcome": "Приветствие", "photo": "Фото приветствия",
+    "instructions": "Инструкция", "faq": "Частые вопросы",
+    "catalog_button": "Кнопка «Тарифы»", "subscription_button": "Кнопка «Моя подписка»",
+    "instructions_button": "Кнопка «Как подключиться»", "support_button": "Кнопка «Поддержка»",
+    "news_button": "Кнопка «Новости»", "faq_button": "Кнопка «Частые вопросы»",
+}
+LIMITS = {"welcome": 800, "instructions": 1400, "faq": 1400, "photo": 512}
+content_items = sa.Table(
+    "bot_content_items", metadata,
+    sa.Column("key", sa.String(32), primary_key=True),
+    sa.Column("value", sa.Text()),
+    sa.Column("revision", sa.BigInteger(), nullable=False),
+    sa.Column("updated_by", sa.BigInteger(), nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+    sa.CheckConstraint("revision > 0", name="ck_bot_content_revision"),
+)
+
+
+class ContentConflict(Exception):
+    """Unknown setting, invalid content or stale editor."""
+
+
+class Content:
+    def __init__(self, engine: AsyncEngine):
+        self.engine = engine
+
+    async def read(self, *keys: str):
+        async with self.engine.connect() as db:
+            rows = await db.execute(sa.select(content_items).where(content_items.c.key.in_(keys)))
+            return {row["key"]: row for row in rows.mappings()}
+
+    async def set(
+        self, actor: int, key: str, revision: int, value: str | None, *, photo: bool = False,
+    ) -> None:
+        if key not in LABELS or revision < 0 or (value is not None and photo != (key == "photo")):
+            raise ContentConflict
+        if value is not None:
+            value = value.strip()
+            multiline = key in {"welcome", "instructions", "faq"}
+            if (not value or any(not c.isprintable() and not (multiline and c == "\n")
+                                 for c in value)
+                    or len(value.encode("utf-16-le")) // 2 > LIMITS.get(key, 48)):
+                raise ContentConflict
+        async with self.engine.begin() as db:
+            if revision == 0:
+                stmt = insert(content_items).values(
+                    key=key, revision=1, value=value, updated_by=actor,
+                ).on_conflict_do_nothing(index_elements=[content_items.c.key])
+            else:
+                stmt = content_items.update().where(
+                    content_items.c.key == key, content_items.c.revision == revision,
+                ).values(
+                    value=value, revision=revision + 1, updated_by=actor,
+                    updated_at=sa.func.now(),
+                )
+            result = await db.execute(stmt.returning(content_items.c.key))
+            if result.scalar_one_or_none() is None:
+                raise ContentConflict
+
+
+def value_or(rows, key: str, fallback: str = "") -> str:
+    return (rows.get(key) or {}).get("value") or fallback

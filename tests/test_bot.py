@@ -38,7 +38,9 @@ class Telegram:
         self.dispatcher = dispatcher
         self.api = api
 
-    async def send(self, value, *, user=USER, chat_type="private", chat_id=None, message_id=1):
+    async def send(
+        self, value, *, user=USER, chat_type="private", chat_id=None, message_id=1, photo=None,
+    ):
         self.api.reset_mock()
         actor = {"id": user, "is_bot": False, "first_name": "Test"}
         message = {
@@ -49,7 +51,9 @@ class Telegram:
                 "type": chat_type,
             },
         }
-        if value.startswith("/"):
+        if photo is not None:
+            payload = {"message": {**message, "from": actor, "caption": value, "photo": [photo]}}
+        elif value.startswith("/"):
             payload = {"message": {**message, "from": actor, "text": value}}
         else:
             payload = {"callback_query": {
@@ -106,6 +110,10 @@ def test_admin_checks_every_entry_point():
             assert denied.show_alert
             denied, = await client.send("/ticket_reply 1 1 | Test")
             assert denied.text == "Доступ запрещён."
+            denied, = await client.send("/content_edit welcome 0 | Test")
+            assert denied.text == "Доступ запрещён."
+            denied, = await client.send("vpn:admin:content:welcome")
+            assert denied.show_alert
             denied, = await client.send(f"vpn:admin:grantok:{uuid4().hex}")
             assert denied.show_alert
             for action in ("vpn:admin:nodes:0", f"vpn:admin:node:{uuid4().hex}",
@@ -293,6 +301,51 @@ def test_support_ticket_access_reply_and_close_in_private_telegram(database_url)
                 assert "Закрыто" in closed.text
                 _, queue = await client.send("vpn:admin:tickets:0", user=ADMIN)
                 assert queue.text == "Открытых обращений нет."
+        finally:
+            async with engine.begin() as connection:
+                await connection.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_bot_editor_updates_copy_menu_and_welcome_photo(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"content_test_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as connection:
+                await connection.run_sync(metadata.create_all)
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, BotStore(isolated))
+                initial, = await client.send("/start")
+                assert initial.text == "tuda suda VPN"
+                for key, value in (("welcome", "Hello"), ("faq", "Common answers"),
+                                   ("catalog_button", "Choose a plan")):
+                    saved, = await client.send(f"/content_edit {key} 0 | {value}", user=ADMIN)
+                    assert saved.text == "Содержимое обновлено."
+                stale, = await client.send("/content_edit welcome 0 | Wrong", user=ADMIN)
+                assert "не сохранено" in stale.text
+                home, = await client.send("/start")
+                assert home.text == "Hello"
+                assert home.reply_markup.inline_keyboard[0][0].text == "Choose a plan"
+                assert home.reply_markup.inline_keyboard[-1][0].callback_data == "vpn:faq"
+                _, faq = await client.send("vpn:faq")
+                assert faq.text == "Common answers"
+                saved, = await client.send("/content_photo 0", user=ADMIN, photo={
+                    "file_id": "test-photo-id", "file_unique_id": "test-photo", "width": 200,
+                    "height": 100,
+                })
+                assert saved.text == "Содержимое обновлено."
+                media, = await client.send("/start")
+                assert isinstance(media, SendPhoto) and media.caption == "Hello"
+                assert media.photo == "test-photo-id"
+                await client.send("/content_reset photo 1", user=ADMIN)
+                restored, = await client.send("/start")
+                assert isinstance(restored, SendMessage) and restored.text == "Hello"
         finally:
             async with engine.begin() as connection:
                 await connection.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
