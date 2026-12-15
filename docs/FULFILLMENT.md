@@ -51,3 +51,9 @@ current client connectivity or immediate termination of existing sessions.
 REALITY and a real Telegram test-shop flow still need dedicated smoke testing.
 
 See [NODES.md](NODES.md) for staging node pools, capacity and maintenance admission.
+
+For manual grants in an isolated test environment, set VPN_TEST_MANUAL_ONLY=1
+alongside VPN_TEST_FULFILLMENT_ENABLED=1 and configure the test node, database
+and encryption keys. The fulfillment process handles only confirmed manual grants
+and previously verified refunds in this mode. It leaves paid orders queued and
+starts without a YooKassa client or credentials.
