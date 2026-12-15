@@ -30,3 +30,14 @@ Revoked or unmanaged subscriptions are not reissued automatically. No live sales
 
 Cancel permanently invalidates an unconfirmed request; a confirmed request cannot
 be silently canceled using the old preview. A repeated cancellation is harmless.
+
+After a managed revoke/block and subsequent unblock, an administrator may
+explicitly confirm a new manual grant. The worker waits for the old node's
+revocation ACK, starts a new term from now, generates a different key and
+clears the revoked marker only after the new ACK. Stale prepared jobs are
+ignored as blockers only when a later audited administrative revoke/block
+superseded their target revision; their financial and audit records remain.
+Prior orders and referral rewards do not reactivate a revoked subscription.
+A new paid order against a retained revoked subscription still requires
+operator review. Unmanaged configurations remain fail-closed. ACK proves
+configured key removal, not termination of already-open client connections.

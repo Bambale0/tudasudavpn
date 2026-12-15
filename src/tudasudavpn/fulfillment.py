@@ -13,9 +13,10 @@ import sqlalchemy as sa
 from cryptography.fernet import Fernet
 from sqlalchemy.dialects.postgresql import insert
 
+from tudasudavpn.access_policy import pending_revocation, revoked_after
 from tudasudavpn.bot_store import key_reissues, pending_key_reissue, subscriptions, users
 from tudasudavpn.control_store import ControlStore, nodes
-from tudasudavpn.manual_grants import grants
+from tudasudavpn.manual_grants import grants, prepared_grant
 from tudasudavpn.payments import Billing, billing_from_env, orders, outbox
 from tudasudavpn.referrals import awards, qualified_order
 from tudasudavpn.trials import has_access_history, trials
@@ -39,7 +40,19 @@ def prepared_trial(user_id: int):
     return sa.exists(sa.select(1).where(
         trials.c.user_id == user_id, trials.c.node_revision.is_not(None),
         trials.c.processed_at.is_(None),
+        ~revoked_after(user_id, trials.c.access_revision + 1),
     ))
+
+
+def prepared_paid_order(user_id: int, *, exclude=None):
+    query = sa.select(1).select_from(orders.join(outbox)).where(
+        orders.c.user_id == user_id, outbox.c.node_revision.is_not(None),
+        outbox.c.processed_at.is_(None), outbox.c.refund_reconciled_at.is_(None),
+        ~revoked_after(user_id, outbox.c.target_access_revision),
+    )
+    if exclude is not None:
+        query = query.where(outbox.c.order_id != exclude)
+    return sa.exists(query)
 
 
 @dataclass(frozen=True)
@@ -185,24 +198,15 @@ class Fulfillment:
             # Ordinary subscription renewals change the revision, not this epoch.
             if row["access_epoch"] != customer["access_epoch"]:
                 return self._review(db, order_id, "customer_access_epoch_changed")
+            if db.scalar(sa.select(pending_revocation(user_id))):
+                return "waiting_revocation_ack"
             if db.scalar(sa.select(pending_key_reissue(user_id))):
                 return "waiting_key_reissue"
             if db.scalar(sa.select(prepared_trial(user_id))):
                 return "waiting_previous_trial"
-            other_pending = db.scalar(sa.select(sa.exists(
-                sa.select(1).select_from(orders.join(outbox)).where(
-                    orders.c.user_id == user_id, outbox.c.order_id != order_id,
-                    outbox.c.node_revision.is_not(None), outbox.c.processed_at.is_(None),
-                    outbox.c.refund_reconciled_at.is_(None),
-                )
-            )))
-            if other_pending:
+            if db.scalar(sa.select(prepared_paid_order(user_id, exclude=order_id))):
                 return "waiting_previous_order"
-
-            if db.scalar(sa.select(sa.exists(sa.select(1).select_from(grants).where(
-                grants.c.user_id == user_id, grants.c.node_revision.is_not(None),
-                grants.c.processed_at.is_(None),
-            )))):
+            if db.scalar(sa.select(prepared_grant(user_id))):
                 return "waiting_previous_order"
             return self._advance(db, row, job, outbox, outbox.c.order_id, order_id)
 
@@ -335,20 +339,20 @@ class Fulfillment:
                 return review("customer_blocked")
             if source is not None and not verified:
                 return review("referral_payment_requires_review")
+            expected = job["access_revision"] + (1 if job["node_revision"] is not None else 0)
+            if customer["access_revision"] != expected:
+                return review("customer_access_changed")
+            if db.scalar(sa.select(pending_revocation(user_id))):
+                return "waiting_revocation_ack"
             if db.scalar(sa.select(pending_key_reissue(user_id))):
                 return "waiting_key_reissue"
             if db.scalar(sa.select(prepared_trial(user_id))):
                 return "waiting_previous_trial"
-            if db.scalar(sa.select(sa.exists(sa.select(1).select_from(orders.join(outbox)).where(
-                orders.c.user_id == user_id, outbox.c.node_revision.is_not(None),
-                outbox.c.processed_at.is_(None),
-                outbox.c.refund_reconciled_at.is_(None),
-            )))):
+            if db.scalar(sa.select(prepared_paid_order(user_id))):
                 return "waiting_previous_order"
-            expected = job["access_revision"] + (1 if job["node_revision"] is not None else 0)
-            if customer["access_revision"] != expected:
-                return review("customer_access_changed")
-            return self._advance(db, job, job, grants, grants.c.id, grant_id)
+            return self._advance(
+                db, job, job, grants, grants.c.id, grant_id, reactivate=source is None,
+            )
 
     def process_trial(self, user_id: int) -> str:
         with self.engine.begin() as db:
@@ -427,7 +431,7 @@ class Fulfillment:
             db.execute(key_reissues.update().where(match).values(processed_at=now))
             return "complete"
 
-    def _advance(self, db, row, job, job_table, job_key, job_id) -> str:
+    def _advance(self, db, row, job, job_table, job_key, job_id, *, reactivate=False) -> str:
         """Shared desired-state and fresh ACK transition for paid and manual requests."""
         user_id = row["user_id"]
 
@@ -441,7 +445,15 @@ class Fulfillment:
         previous = db.execute(sa.select(subscriptions).where(
             subscriptions.c.user_id == user_id,
         ).with_for_update()).mappings().one_or_none()
-        if previous is not None and (assignment is None or previous["revoked_at"] is not None):
+        if previous is not None and previous["revoked_at"] is not None:
+            # A newly confirmed manual grant, never a historic payment or a
+            # referral/trial, may reopen a cleanly revoked entitlement.
+            if (not reactivate or previous["encrypted_config"] is not None
+                    or not db.scalar(sa.select(revoked_after(user_id, 0)))
+                    or (assignment is not None) != (job["node_revision"] is not None)):
+                return review("existing_subscription_requires_review")
+            previous = None
+        if previous is not None and assignment is None:
             return review("existing_subscription_requires_review")
         selected, reason = self._select_node(db, assignment)
         if selected is None:
@@ -472,7 +484,7 @@ class Fulfillment:
                 encrypted_config=assignment["encrypted_config"],
             ).on_conflict_do_update(index_elements=[subscriptions.c.user_id], set_={
                 "plan_name": row["plan_name"], "expires_at": job["target_expires_at"],
-                "encrypted_config": assignment["encrypted_config"],
+                "encrypted_config": assignment["encrypted_config"], "revoked_at": None,
             })
             db.execute(statement)
             access_revision = db.execute(users.update().where(users.c.id == user_id).values(

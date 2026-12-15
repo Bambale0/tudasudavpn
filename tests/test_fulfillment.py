@@ -16,7 +16,7 @@ from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.customer_admin import CustomerAdmin
 from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, metadata
-from tudasudavpn.manual_grants import grants
+from tudasudavpn.manual_grants import ManualGrants, grants
 from tudasudavpn.payments import Billing, Payment, orders, outbox
 from tudasudavpn.referrals import awards, referrals
 from tudasudavpn.reissues import ReissueConflict, Reissues
@@ -540,3 +540,50 @@ def test_prepared_order_cannot_finalize_after_admin_revoke(stage):
     assert stage.worker.process(order) == "review"
     assert stage.job(order)["review_reason"] == "customer_access_epoch_changed"
     assert stage.subscription() is None
+
+
+@pytest.mark.parametrize("old_state", ["completed_manual", "prepared_manual", "prepared_paid"])
+def test_explicit_new_grant_waits_for_revocation_ack_and_gets_new_key(stage, old_state):
+    paid = old_state == "prepared_paid"
+    old = stage.pay() if paid else manual_request(stage)
+    process = stage.worker.process if paid else stage.worker.process_manual
+    assert process(old) == "waiting_ack"
+    old_key, = stage.ack().credentials
+    if old_state == "completed_manual":
+        assert process(old) == "complete"
+
+    async def revoke_and_grant():
+        engine = create_async_engine(stage.engine.url, hide_parameters=True)
+        try:
+            isolated = engine.execution_options(
+                schema_translate_map=stage.engine.get_execution_options()["schema_translate_map"],
+            )
+            admin = CustomerAdmin(isolated, stage.control.cipher)
+            card = await admin.card(123)
+            revision = await admin.change(999, 123, card.customer.access_revision, "block")
+            revision = await admin.change(999, 123, revision, "unblock")
+            assert (await admin.card(123)).pending_revocation
+            service = ManualGrants(isolated)
+            request = await service.draft(999, 773, 123, revision, stage.plan_id, 7)
+            await service.confirm(999, request["id"])
+            return request["id"]
+        finally:
+            await engine.dispose()
+
+    fresh = asyncio.run(revoke_and_grant())
+    assert stage.worker.process_manual(fresh) == "waiting_revocation_ack"
+    assert stage.ack().credentials == ()
+    assert stage.worker.process_manual(fresh) == "waiting_ack"
+    sub = stage.subscription()
+    assert sub is None or sub["revoked_at"] is not None
+    new_key, = stage.ack().credentials
+    assert new_key.key_id != old_key.key_id and new_key.secret != old_key.secret
+    assert stage.worker.process_manual(fresh) == "complete"
+    sub = stage.subscription()
+    assert sub["revoked_at"] is None
+    assert sub["expires_at"].timestamp() == new_key.expires_at
+    if old_state != "completed_manual":
+        assert process(old) == "review"
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(assignments)) == 1
+        assert db.scalar(sa.select(sa.func.count()).select_from(orders)) == int(paid)

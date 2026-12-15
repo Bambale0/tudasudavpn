@@ -6,11 +6,11 @@ import sqlalchemy as sa
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from tudasudavpn.access_policy import pending_revocation
 from tudasudavpn.bot_store import key_reissues, pending_key_reissue, subscriptions, users
 from tudasudavpn.control_store import ControlStore
-from tudasudavpn.fulfillment import assignments, prepared_trial
-from tudasudavpn.manual_grants import grants
-from tudasudavpn.payments import orders, outbox
+from tudasudavpn.fulfillment import assignments, prepared_paid_order, prepared_trial
+from tudasudavpn.manual_grants import prepared_grant
 from tudasudavpn.vpn import Credential
 
 
@@ -47,15 +47,8 @@ class Reissues:
         if customer is None or customer["blocked"] or customer["access_revision"] != revision:
             raise ReissueConflict
         changing = sa.or_(
-            pending_key_reissue(user_id), prepared_trial(user_id),
-            sa.exists(sa.select(1).select_from(orders.join(outbox)).where(
-                orders.c.user_id == user_id, outbox.c.node_revision.is_not(None),
-                outbox.c.processed_at.is_(None), outbox.c.refund_reconciled_at.is_(None),
-            )),
-            sa.exists(sa.select(1).where(
-                grants.c.user_id == user_id, grants.c.node_revision.is_not(None),
-                grants.c.processed_at.is_(None),
-            )),
+            pending_key_reissue(user_id), prepared_trial(user_id), pending_revocation(user_id),
+            prepared_paid_order(user_id), prepared_grant(user_id),
         )
         if db.scalar(sa.select(changing)):
             raise ReissueConflict

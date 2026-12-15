@@ -7,6 +7,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from tudasudavpn.access_policy import revoked_after
 from tudasudavpn.bot_store import metadata, plans, users
 
 grants = sa.Table(
@@ -50,6 +51,17 @@ def pending_grant(user_id: int):
     return sa.exists(sa.select(1).select_from(grants).where(
         grants.c.user_id == user_id, grants.c.confirmed_at.is_not(None),
         grants.c.processed_at.is_(None),
+        ~revoked_after(user_id, grants.c.access_revision + sa.case(
+            (grants.c.node_revision.is_not(None), 1), else_=0,
+        )),
+    ))
+
+
+def prepared_grant(user_id: int):
+    return sa.exists(sa.select(1).where(
+        grants.c.user_id == user_id, grants.c.node_revision.is_not(None),
+        grants.c.processed_at.is_(None),
+        ~revoked_after(user_id, grants.c.access_revision + 1),
     ))
 
 

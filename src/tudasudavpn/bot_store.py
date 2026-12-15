@@ -20,6 +20,21 @@ users = sa.Table(
     sa.CheckConstraint("access_revision > 0", name="ck_telegram_access_revision"),
     sa.CheckConstraint("id > 0 AND id < 4503599627370496", name="ck_telegram_user_id"),
 )
+access_events = sa.Table(
+    "customer_access_events", metadata,
+    sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),
+    sa.Column("user_id", sa.ForeignKey(users.c.id), nullable=False),
+    sa.Column("actor_id", sa.BigInteger(), nullable=False),
+    sa.Column("action", sa.String(16), nullable=False),
+    sa.Column("access_revision", sa.BigInteger(), nullable=False),
+    sa.Column("node_id", sa.Uuid()),
+    sa.Column("node_revision", sa.BigInteger()),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+    sa.UniqueConstraint("user_id", "access_revision", name="uq_customer_access_revision"),
+)
+sa.Index("ix_customer_access_user", access_events.c.user_id, access_events.c.id)
+
 key_reissues = sa.Table(
     "vpn_key_reissues", metadata,
     sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),
