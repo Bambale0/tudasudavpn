@@ -24,3 +24,9 @@ Scope: this uses TLS/VLESS Vision, not REALITY. A separate REALITY-specific
 staging connectivity test remains mandatory before enabling sales. Revocation
 of already-open streams, device clients, and host-level clock and restart
 policies remain unverified. No deployment is performed.
+
+## Loopback isolation
+Xray v26.11.9's Freedom outbound defaults to blocking private destinations for
+VLESS. See https://github.com/XTLS/Xray-core/blob/v26.11.9/proxy/freedom/freedom.go .
+The test fixture permits only its ephemeral loopback HTTP origin port and blocks
+all other TCP/UDP destinations. This exception is not a production setting.

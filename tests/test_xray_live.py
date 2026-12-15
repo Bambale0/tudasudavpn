@@ -121,7 +121,7 @@ def tls_material(directory):
     return certificate, key
 
 
-def server_config(api_port, vpn_port, certificate, key):
+def server_config(api_port, vpn_port, certificate, key, origin_port):
     return {
         "log": {"loglevel": "none"},
         "api": {
@@ -139,7 +139,17 @@ def server_config(api_port, vpn_port, certificate, key):
                 }]},
             },
         }],
-        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        # Xray v26.11.9 blocks private destinations for VLESS by default.
+        # This isolated fixture permits only the ephemeral HTTP origin, not
+        # other loopback endpoints or public destinations.
+        "outbounds": [{
+            "tag": "direct", "protocol": "freedom",
+            "settings": {"finalRules": [
+                {"action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"],
+                 "port": origin_port},
+                {"action": "block", "network": "tcp,udp"},
+            ]},
+        }],
     }
 
 
@@ -203,7 +213,7 @@ def test_real_xray_provision_restart_revoke_and_expire(binary, origin, tmp_path)
     state_path = tmp_path / "state.db"
     state = NodeState(state_path)
     backend = XrayBackend(binary, api_port, "managed")
-    server = server_config(api_port, vpn_port, cert, key)
+    server = server_config(api_port, vpn_port, cert, key, origin_port)
     client = client_config(vpn_port, proxy_port, credential, cert)
     server_path = tmp_path / "server.json"
     with run_xray(binary, client, tmp_path / "client.json", [proxy_port]):
