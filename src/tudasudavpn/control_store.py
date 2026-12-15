@@ -1,0 +1,150 @@
+"""Transactional central node registry and encrypted desired snapshots."""
+
+import hashlib
+import hmac
+import json
+import secrets
+from dataclasses import dataclass, field
+from uuid import UUID, uuid4
+
+import sqlalchemy as sa
+from cryptography.fernet import Fernet
+from sqlalchemy.engine import Connection, Engine
+
+from tudasudavpn.vpn import Credential
+
+metadata = sa.MetaData()
+nodes = sa.Table(
+    "vpn_nodes", metadata,
+    sa.Column("id", sa.Uuid(), primary_key=True),
+    sa.Column("token_digest", sa.LargeBinary(32), nullable=False, unique=True),
+    sa.Column("desired_revision", sa.BigInteger(), nullable=False, server_default="0"),
+    sa.Column("applied_revision", sa.BigInteger(), nullable=False, server_default="0"),
+    sa.Column("snapshot", sa.LargeBinary()),
+    sa.Column("last_seen", sa.DateTime(timezone=True)),
+    sa.CheckConstraint("desired_revision >= 0", name="ck_node_desired"),
+    sa.CheckConstraint(
+        "applied_revision >= 0 AND applied_revision <= desired_revision",
+        name="ck_node_applied",
+    ),
+    sa.CheckConstraint(
+        "(desired_revision = 0 AND snapshot IS NULL) OR "
+        "(desired_revision > 0 AND snapshot IS NOT NULL)",
+        name="ck_node_snapshot",
+    ),
+)
+events = sa.Table(
+    "node_events", metadata,
+    sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),
+    sa.Column("node_id", sa.Uuid(), sa.ForeignKey("vpn_nodes.id"), nullable=False),
+    sa.Column("action", sa.Text(), nullable=False),
+    sa.Column("revision", sa.BigInteger(), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(),
+              nullable=False),
+)
+sa.Index("ix_node_events_node_id", events.c.node_id)
+
+
+class Unauthorized(Exception):
+    pass
+
+
+class RevisionConflict(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    revision: int
+    credentials: tuple[Credential, ...] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Registration:
+    node_id: UUID
+    token: str = field(repr=False)
+
+
+def digest(token: str) -> bytes:
+    return hashlib.sha256(token.encode("utf-8")).digest()
+
+
+class ControlStore:
+    def __init__(self, engine: Engine, cipher: Fernet):
+        self.engine = engine
+        self.cipher = cipher
+
+    def _audit(self, db: Connection, node_id: UUID, action: str, revision: int) -> None:
+        db.execute(events.insert().values(node_id=node_id, action=action, revision=revision))
+
+    def register(self) -> Registration:
+        reg = Registration(uuid4(), secrets.token_urlsafe(32))
+        with self.engine.begin() as db:
+            db.execute(nodes.insert().values(id=reg.node_id, token_digest=digest(reg.token)))
+            self._audit(db, reg.node_id, "register", 0)
+        return reg
+
+    def _locked(self, db: Connection, node_id: UUID):
+        return db.execute(
+            sa.select(nodes).where(nodes.c.id == node_id).with_for_update()
+        ).mappings().one_or_none()
+
+    def _authenticate(self, db: Connection, node_id: UUID, token: str):
+        row = self._locked(db, node_id)
+        stored = bytes(row["token_digest"]) if row else bytes(32)
+        valid = hmac.compare_digest(stored, digest(token))
+        if not row or not valid:
+            raise Unauthorized
+        return row
+
+    def publish(
+        self, node_id: UUID, expected_revision: int, credentials: tuple[Credential, ...]
+    ) -> int:
+        if (len({c.key_id for c in credentials}) != len(credentials)
+                or len({c.secret for c in credentials}) != len(credentials)):
+            raise ValueError("Duplicate desired key or credential")
+        desired = sorted((str(c.key_id), str(c.secret)) for c in credentials)
+        with self.engine.begin() as db:
+            row = self._locked(db, node_id)
+            if row is None:
+                raise KeyError("Unknown node")
+            if expected_revision != row["desired_revision"]:
+                raise RevisionConflict
+            if row["snapshot"] is not None:
+                old = self._decode(node_id, row["desired_revision"], row["snapshot"])
+                if desired == sorted((str(c.key_id), str(c.secret)) for c in old.credentials):
+                    return expected_revision
+            revision = expected_revision + 1
+            payload = json.dumps({
+                "node": str(node_id), "revision": revision, "keys": desired,
+            }).encode()
+            db.execute(nodes.update().where(nodes.c.id == node_id).values(
+                desired_revision=revision, snapshot=self.cipher.encrypt(payload),
+            ))
+            self._audit(db, node_id, "publish", revision)
+            return revision
+
+    def _decode(self, node_id: UUID, revision: int, encrypted: bytes) -> Snapshot:
+        payload = json.loads(self.cipher.decrypt(bytes(encrypted)))
+        if payload["node"] != str(node_id) or payload["revision"] != revision:
+            raise ValueError("Snapshot identity mismatch")
+        return Snapshot(revision, tuple(Credential(UUID(k), UUID(s)) for k, s in payload["keys"]))
+
+    def fetch(self, node_id: UUID, token: str) -> Snapshot | None:
+        with self.engine.begin() as db:
+            row = self._authenticate(db, node_id, token)
+            db.execute(nodes.update().where(nodes.c.id == node_id).values(last_seen=sa.func.now()))
+            if row["snapshot"] is None:
+                return None
+            return self._decode(node_id, row["desired_revision"], row["snapshot"])
+
+    def acknowledge(self, node_id: UUID, token: str, revision: int) -> None:
+        with self.engine.begin() as db:
+            row = self._authenticate(db, node_id, token)
+            if not 1 <= revision <= row["desired_revision"]:
+                raise RevisionConflict
+            db.execute(nodes.update().where(nodes.c.id == node_id).values(
+                applied_revision=max(revision, row["applied_revision"]), last_seen=sa.func.now(),
+            ))
+            if revision > row["applied_revision"]:
+                self._audit(db, node_id, "acknowledge", revision)
