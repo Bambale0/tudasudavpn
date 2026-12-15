@@ -1,11 +1,13 @@
 """Durable two-phase fulfillment for the explicitly isolated test environment."""
 
+import argparse
 import json
 import logging
 import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -582,8 +584,29 @@ class Fulfillment:
         return len(ids)
 
 
+def cycle_heartbeat(path: Path | None) -> None:
+    if path is not None:
+        temporary = path.with_suffix(".tmp")
+        temporary.write_bytes(b"ok\n")
+        temporary.replace(path)
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Test VPN fulfillment worker")
+    parser.add_argument("--check-config", action="store_true")
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
+    if args.check_config:
+        try:
+            run_from_env(check_only=True)
+        except Exception:
+            raise SystemExit("Fulfillment configuration or database check failed") from None
+        print("Fulfillment configuration and test node registration verified")
+        return
+    run_from_env(check_only=False)
+
+
+def run_from_env(*, check_only: bool) -> None:
     if os.environ.get("VPN_TEST_FULFILLMENT_ENABLED") != "1":
         raise RuntimeError("Test fulfillment disabled")
     freshness = int(os.environ.get("VPN_NODE_FRESHNESS_SECONDS", "120"))
@@ -610,8 +633,21 @@ def main() -> None:
             billing, ControlStore(engine, Fernet(os.environ["CONTROL_ENCRYPTION_KEY"])),
             Fernet(os.environ["VPN_CONFIG_KEY"]), node,
         )
+        if check_only:
+            with engine.connect() as db:
+                configured_ids = {candidate.node_id for candidate in worker.pool}
+                enrolled = set(db.scalars(sa.select(nodes.c.id).where(
+                    nodes.c.id.in_(configured_ids), nodes.c.test_fulfillment,
+                    nodes.c.token_digest.is_not(None),
+                )))
+                if enrolled != configured_ids:
+                    raise ValueError("Invalid test node registration")
+            return
+        filename = os.environ.get("VPN_FULFILLMENT_HEARTBEAT")
+        heartbeat = Path(filename) if filename else None
         while True:
             worker.run_due(retry_seconds=interval)
+            cycle_heartbeat(heartbeat)
             time.sleep(interval)
     finally:
         if billing is not None:

@@ -16,7 +16,7 @@ from tudasudavpn.bot_store import metadata as bot_metadata
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.customer_admin import CustomerAdmin
-from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, metadata
+from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, cycle_heartbeat, metadata
 from tudasudavpn.manual_grants import ManualGrants, grants
 from tudasudavpn.payments import Billing, Payment, orders, outbox
 from tudasudavpn.referrals import awards, referrals
@@ -261,6 +261,14 @@ def test_manual_only_worker_leaves_paid_order_queued_without_provider(stage):
     assert worker.process(order_id) == "payments_disabled"
     assert stage.job(order_id)["node_revision"] is None
     stage.provider.get.assert_not_called()
+
+
+def test_fulfillment_heartbeat_is_replaced_after_a_cycle(tmp_path):
+    status = tmp_path / "cycle"
+    cycle_heartbeat(None)
+    cycle_heartbeat(status)
+    assert status.read_bytes() == b"ok\n"
+    assert list(tmp_path.iterdir()) == [status]
 
 
 def test_trial_cannot_repeat_and_waits_for_real_node_ack(stage):

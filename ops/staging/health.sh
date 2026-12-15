@@ -17,19 +17,31 @@ status=$(curl --silent --show-error --max-time 5 --cacert "$certificate" \
 test "$status" = 401
 nft list table inet tudasudavpn_stage >/dev/null
 
-read -r registered healthy < <(runuser -u postgres -- psql -X -A -t --field-separator=' ' \
+counts=$(runuser -u postgres -- psql -X -A -t --field-separator=' ' \
     --set=ON_ERROR_STOP=1 --dbname=tudasuda_stg <<'SQL'
 SELECT count(*), count(*) FILTER (
   WHERE last_seen > now() - interval '2 minutes'
     AND last_ack_at > now() - interval '2 minutes'
     AND applied_revision = desired_revision
 )
+read -r registered healthy <<<"$counts"
 FROM vpn_nodes
 WHERE test_fulfillment AND token_digest IS NOT NULL;
 SQL
 )
 if (( registered < 1 || registered != healthy )); then
     printf 'Staging node synchronization: %s/%s healthy\n' "$healthy" "$registered" >&2
+    exit 1
+fi
+
+heartbeat=/run/tudasudavpn-stage-fulfillment/cycle
+if [[ ! -f "$heartbeat" ]]; then
+    printf 'Fulfillment has not completed a cycle\n' >&2
+    exit 1
+fi
+age=$(($(date +%s) - $(stat -c %Y -- "$heartbeat")))
+if (( age < 0 || age > 120 )); then
+    printf 'Fulfillment heartbeat is stale: %s seconds\n' "$age" >&2
     exit 1
 fi
 
