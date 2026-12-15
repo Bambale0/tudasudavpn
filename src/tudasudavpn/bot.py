@@ -44,7 +44,7 @@ from tudasudavpn.node_admin import NodeAdmin, NodeConflict, metrics_text
 from tudasudavpn.notices import LABELS, MAX_OFFSET_HOURS, NoticeConflict, Notices, validate_notice
 from tudasudavpn.operations import KINDS as REVIEW_KINDS
 from tudasudavpn.operations import REASONS as REVIEW_REASONS
-from tudasudavpn.operations import Operations
+from tudasudavpn.operations import Operations, queue_text
 from tudasudavpn.payments import pending_fulfillment
 from tudasudavpn.promotions import PromoTerms, Promotions, normalize_code
 from tudasudavpn.referrals import ReferralConflict, Referrals, parse_referral
@@ -75,6 +75,7 @@ USER_BUTTONS = (
 ADMIN_MENU = keyboard(
     ("Сводка", "admin:overview"),
     ("⚠️ На проверке", "admin:reviews:0"),
+    ("Очереди и задержки", "admin:queues"),
     ("Управление тарифами", "admin:catalog:0"),
     ("👥 Пользователи", "admin:users:0"),
     ("VPN-серверы", "admin:nodes:0"),
@@ -1153,6 +1154,20 @@ def build_router(
             await message.answer("Фото не принято. Откройте редактор заново.",
                                  reply_markup=keyboard(("Редактор бота", "admin:content")))
 
+    async def show_queues(message: Message) -> None:
+        rows = await Operations(store.engine).queues()
+        await message.answer(
+            "Очереди и задержки\n\n" + "\n\n".join(queue_text(row) for row in rows) +
+            "\n\nПо расписанию — срок попытки наступил, но обработчик может быть занят "
+            "или выключен. Начато — выдача подготовлена либо отправка начата; "
+            "это не подтверждение доставки. Старшая — возраст старейшей записи.",
+            reply_markup=keyboard(
+                ("Обновить", "admin:queues"), ("На проверке", "admin:reviews:0"),
+                ("VPN-серверы", "admin:nodes:0"), ADMIN_HOME,
+            ),
+            parse_mode=None,
+        )
+
     async def show_reviews(message: Message, page: int) -> None:
         rows = await Operations(store.engine).reviews(page * PAGE_SIZE, PAGE_SIZE + 1)
         lines = ["На ручной проверке", "Записи не удаляются и не повторяются из этого раздела."]
@@ -1480,7 +1495,7 @@ def build_router(
         r"admin:d(?:save|cancel):[0-9a-f]{32}|admin:bnew:(?:all|active|inactive)|"
         r"sub_link|sub_link_(?:rotate|confirm):[0-9]{1,19}|"
         r"key_(?:reissue|confirm):[0-9]{1,19}|"
-        r"admin|admin:overview|admin:reviews:[0-9]{1,9}|"
+        r"admin|admin:overview|admin:queues|admin:reviews:[0-9]{1,9}|"
         r"admin:promos|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
         r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired|support_reply))?|"
         r"admin:finance(?:csv)?:(?:day|week|month)|"
@@ -1821,6 +1836,8 @@ def build_router(
                 f"Активные подписки: {overview.active_subscriptions}",
                 reply_markup=keyboard(ADMIN_HOME),
             )
+        elif action == "admin:queues":
+            await show_queues(message)
         elif action.startswith("admin:reviews:"):
             await show_reviews(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith(("catalog:", "admin:catalog:")):
