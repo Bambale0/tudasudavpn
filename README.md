@@ -57,3 +57,5 @@ pytest -q
 
 Set `TEST_DATABASE_URL` to a disposable migrated PostgreSQL database to include
 integration tests. See [roadmap](docs/ROADMAP.md).
+
+See [YooKassa integration](docs/PAYMENTS.md) for the separate web payment backend.

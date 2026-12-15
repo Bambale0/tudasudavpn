@@ -19,6 +19,8 @@ plans = sa.Table(
     sa.Column("name", sa.String(100), nullable=False),
     sa.Column("duration_days", sa.Integer(), nullable=False),
     sa.Column("price_stars", sa.Integer(), nullable=False),
+    sa.Column("price_kopecks", sa.BigInteger()),
+    sa.CheckConstraint("price_kopecks > 0", name="ck_vpn_plan_rub_price"),
     sa.Column("published", sa.Boolean(), nullable=False, server_default=sa.false()),
     sa.Column("revision", sa.BigInteger(), nullable=False, server_default="1"),
     sa.Column("creation_request", sa.String(64)),
@@ -62,6 +64,7 @@ class Plan:
     published: bool
     id: int
     revision: int
+    price_kopecks: int | None
 
 
 @dataclass(frozen=True)
@@ -86,7 +89,7 @@ class PlanConflict(Exception):
 def plan_columns():
     return (
         plans.c.name, plans.c.duration_days, plans.c.price_stars,
-        plans.c.published, plans.c.id, plans.c.revision,
+        plans.c.published, plans.c.id, plans.c.revision, plans.c.price_kopecks,
     )
 
 
@@ -179,6 +182,15 @@ class BotStore:
         self, actor_id: int, plan_id: int, revision: int, terms: PlanTerms,
     ) -> Plan:
         return await self._change_plan(actor_id, plan_id, revision, "edit", asdict(terms))
+
+    async def set_rub_price(
+        self, actor_id: int, plan_id: int, revision: int, kopecks: int,
+    ) -> Plan:
+        if type(kopecks) is not int or not 1 <= kopecks <= 2**63 - 1:
+            raise ValueError("Invalid RUB price")
+        return await self._change_plan(
+            actor_id, plan_id, revision, "edit_rub_price", {"price_kopecks": kopecks},
+        )
 
     async def set_plan_visibility(
         self, actor_id: int, plan_id: int, revision: int, published: bool,
