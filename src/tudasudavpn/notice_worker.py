@@ -1,0 +1,134 @@
+"""Reconcile and deliver service notifications without ambiguous resends."""
+
+import asyncio
+import logging
+import os
+from datetime import timedelta
+
+import sqlalchemy as sa
+from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.types import LinkPreviewOptions
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from tudasudavpn.bot_store import users
+from tudasudavpn.config import Settings
+from tudasudavpn.notices import Notices, jobs, notice_events, render_notice, rules
+
+log = logging.getLogger(__name__)
+LOCK_ID = 834197620316
+
+
+class NoticeWorker:
+    def __init__(self, engine: AsyncEngine, bot: Bot):
+        self.engine = engine
+        self.bot = bot
+        self.notices = Notices(engine)
+
+    async def recover(self):
+        async with self.engine.begin() as db:
+            await db.execute(jobs.update().where(jobs.c.status == "sending").values(
+                status="unknown",
+            ))
+
+    async def deliver(self) -> float:
+        async with self.engine.begin() as db:
+            now = await db.scalar(sa.select(sa.func.clock_timestamp()))
+            await db.execute(jobs.update().where(
+                jobs.c.status == "pending", jobs.c.created_at < now - timedelta(days=1),
+            ).values(status="skipped"))
+            retry = await db.scalar(sa.select(sa.func.max(jobs.c.next_attempt)).where(
+                jobs.c.status == "pending", jobs.c.attempts > 0,
+            ))
+            if retry is not None and retry > now:
+                return (retry - now).total_seconds()
+            job = (await db.execute(sa.select(jobs).where(
+                jobs.c.status == "pending", jobs.c.next_attempt <= now,
+            ).order_by(jobs.c.next_attempt, jobs.c.kind, jobs.c.event_key, jobs.c.user_id)
+                .limit(1).with_for_update(skip_locked=True))).mappings().one_or_none()
+            if job is None:
+                return 0
+            match = sa.and_(*(jobs.c[name] == job[name]
+                              for name in ("kind", "event_key", "user_id")))
+            events = notice_events(job["kind"]).subquery()
+            body = await db.scalar(sa.select(rules.c.body).where(
+                rules.c.kind == job["kind"], rules.c.enabled,
+                sa.exists(sa.select(1).select_from(
+                    events.join(users, users.c.id == events.c.user_id),
+                ).where(
+                    events.c.event_key == job["event_key"], events.c.user_id == job["user_id"],
+                    ~users.c.blocked,
+                )),
+            ))
+            if body is None:
+                await db.execute(jobs.update().where(match).values(status="skipped"))
+                return 0
+            await db.execute(jobs.update().where(match).values(
+                status="sending", attempts=jobs.c.attempts + 1,
+            ))
+        status, wait = "unknown", 0
+        try:
+            await self.bot.send_message(
+                job["user_id"], render_notice(body, job), parse_mode=None,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+            status = "sent"
+        except TelegramRetryAfter as exc:
+            wait = max(1, exc.retry_after)
+            status = "pending" if job["attempts"] + 1 < 5 else "failed"
+        except (TelegramBadRequest, TelegramForbiddenError):
+            status = "failed"
+        except Exception:
+            log.warning("Service notice outcome uncertain for kind %s", job["kind"])
+        async with self.engine.begin() as db:
+            await db.execute(jobs.update().where(match, jobs.c.status == "sending").values(
+                status=status, next_attempt=sa.func.now() + timedelta(seconds=wait),
+            ))
+        return wait
+
+    async def run(self, rate: int):
+        if not 1 <= rate <= 10:
+            raise ValueError("Invalid service notice rate")
+        async with self.engine.connect() as lock:
+            acquired = await lock.scalar(sa.select(sa.func.pg_try_advisory_lock(LOCK_ID)))
+            backend_pid = await lock.scalar(sa.select(sa.func.pg_backend_pid()))
+            await lock.commit()
+            if not acquired:
+                raise RuntimeError("Service notice worker already running")
+            try:
+                await self.recover()
+                next_scan = 0.0
+                loop = asyncio.get_running_loop()
+                while True:
+                    if await lock.scalar(sa.select(sa.func.pg_backend_pid())) != backend_pid:
+                        raise RuntimeError("Service notice lock session lost")
+                    await lock.commit()
+                    if loop.time() >= next_scan:
+                        await self.notices.enqueue()
+                        next_scan = loop.time() + 15
+                    wait = await self.deliver()
+                    await asyncio.sleep(max(1 / rate, wait))
+            finally:
+                try:
+                    await lock.execute(sa.select(sa.func.pg_advisory_unlock(LOCK_ID)))
+                    await lock.commit()
+                except Exception:
+                    await lock.invalidate()
+
+
+async def main():
+    if os.environ.get("SERVICE_NOTICES_ENABLED") != "1":
+        raise RuntimeError("Service notice worker disabled")
+    settings = Settings.from_env()
+    rate = int(os.environ.get("SERVICE_NOTICES_RATE", "5"))
+    engine = create_async_engine(os.environ["DATABASE_URL"], hide_parameters=True)
+    try:
+        async with Bot(settings.bot_token) as bot:
+            await NoticeWorker(engine, bot).run(rate)
+    finally:
+        await engine.dispose()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())
