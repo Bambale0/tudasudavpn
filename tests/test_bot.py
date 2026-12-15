@@ -1321,7 +1321,8 @@ def test_operator_queue_snapshot_counts_only_unresolved_work(database_url):
                 _, response = await client.send("vpn:admin:queues", user=ADMIN)
                 assert "Оплаченная выдача: 2" in response.text
                 assert "Обработка возврата: 1" in response.text
-                assert "PRIVATE BODY" not in response.text and "private.invalid" not in response.text
+                assert "PRIVATE BODY" not in response.text
+                assert "private.invalid" not in response.text
                 await client.send("vpn:admin:queues", user=ADMIN)
             async with isolated.connect() as db:
                 assert await db.scalar(sa.select(sa.func.count()).select_from(orders)) == 10
