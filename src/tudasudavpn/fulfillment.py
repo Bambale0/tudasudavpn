@@ -111,9 +111,11 @@ class Fulfillment:
             if not valid or row["status"] != "paid" or row["provider_id"] != payment.id:
                 return self._review(db, order_id, "payment_not_verified")
             user_id = row["user_id"]
-            db.execute(sa.select(users.c.id).where(
+            customer = db.execute(sa.select(users).where(
                 users.c.id == user_id,
-            ).with_for_update()).scalar_one()
+            ).with_for_update()).mappings().one()
+            if customer["blocked"]:
+                return self._review(db, order_id, "customer_blocked")
             other_pending = db.scalar(sa.select(sa.exists(
                 sa.select(1).select_from(orders.join(outbox)).where(
                     orders.c.user_id == user_id, outbox.c.order_id != order_id,
@@ -168,6 +170,9 @@ class Fulfillment:
                     "encrypted_config": assignment["encrypted_config"],
                 })
                 db.execute(statement)
+                db.execute(users.update().where(users.c.id == user_id).values(
+                    access_revision=users.c.access_revision + 1,
+                ))
                 db.execute(outbox.update().where(outbox.c.order_id == order_id).values(
                     processed_at=sa.func.now(),
                 ))
@@ -197,6 +202,9 @@ class Fulfillment:
             revision = self.control.publish_in_transaction(
                 db, self.node.node_id, node["desired_revision"], target,
             )
+            db.execute(users.update().where(users.c.id == user_id).values(
+                access_revision=users.c.access_revision + 1,
+            ))
             db.execute(outbox.update().where(outbox.c.order_id == order_id).values(
                 node_revision=revision, target_expires_at=expiry,
             ))

@@ -85,6 +85,12 @@ def test_admin_checks_every_entry_point():
                     response, = await client.send(action, **context)
                     assert isinstance(response, AnswerCallbackQuery)
                     assert response.show_alert
+            for action in ("vpn:admin:users:0", "vpn:admin:user:123",
+                           "vpn:admin:commit:123:1:block"):
+                denied, = await client.send(action)
+                assert denied.show_alert
+            denied, = await client.send("/user 123")
+            assert denied.text == "Доступ запрещён."
             store.overview.assert_not_awaited()
             store.list_plans.assert_not_awaited()
             for action in ("vpn:admin:new", "vpn:admin:plan:1", "vpn:admin:apply:1:1:1"):
