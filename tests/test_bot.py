@@ -27,6 +27,8 @@ from tudasudavpn.bot_store import (
 )
 from tudasudavpn.broadcasts import campaigns
 from tudasudavpn.config import Settings
+from tudasudavpn.control_store import metadata as control_metadata
+from tudasudavpn.fulfillment import metadata as assignment_metadata
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
 
 USER = 123456789012
@@ -517,7 +519,9 @@ def test_guided_tariffs_search_and_broadcast(database_url):
             async with engine.begin() as db:
                 await db.execute(sa.schema.CreateSchema(schema))
             async with isolated.begin() as db:
+                await db.run_sync(control_metadata.create_all)
                 await db.run_sync(metadata.create_all)
+                await db.run_sync(assignment_metadata.create_all)
             async with Bot("12345:synthetic") as bot:
                 client = telegram(bot, store)
 
