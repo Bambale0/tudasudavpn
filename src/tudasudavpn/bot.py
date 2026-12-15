@@ -27,6 +27,7 @@ from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict
 from tudasudavpn.notices import LABELS, NoticeConflict, Notices
 from tudasudavpn.payments import pending_fulfillment
+from tudasudavpn.trials import TrialConflict, Trials
 
 PAGE_SIZE = 8
 
@@ -40,7 +41,7 @@ def keyboard(*buttons: tuple[str, str]) -> InlineKeyboardMarkup:
 
 HOME = ("Главное меню", "home")
 ADMIN_HOME = ("Админ-меню", "admin")
-USER_MENU = keyboard(
+USER_BUTTONS = (
     ("Тарифы", "catalog:0"),
     ("Моя подписка", "subscription"),
     ("Как подключиться", "instructions"),
@@ -54,6 +55,7 @@ ADMIN_MENU = keyboard(
     ("VPN-серверы", "admin:nodes:0"),
     ("Рассылки", "admin:broadcasts"),
     ("Уведомления", "admin:notices"),
+    ("Пробный доступ", "admin:trial"),
     HOME,
 )
 
@@ -103,7 +105,10 @@ def build_router(
 
     async def show_home(message: Message, user_id: int) -> None:
         await store.register(user_id)
-        await message.answer("tuda suda VPN", reply_markup=USER_MENU)
+        rule = await Trials(store.engine).rule()
+        buttons = USER_BUTTONS + ((("Пробный доступ", "trial"),)
+                                  if rule is not None and rule["enabled"] else ())
+        await message.answer("tuda suda VPN", reply_markup=keyboard(*buttons))
 
     @router.message(CommandStart())
     async def start(message: Message) -> None:
@@ -123,6 +128,32 @@ def build_router(
 
     def broadcasts() -> Broadcasts:
         return Broadcasts(store.engine)
+
+    @router.message(Command("trial_settings"))
+    async def configure_trial(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            _, raw_revision, state, *terms = (message.text or "").split()
+            if state == "on" and len(terms) == 2:
+                plan_id, days = map(positive_id, terms)
+            elif state == "off" and not terms:
+                plan_id, days = None, None
+            else:
+                raise ValueError
+            await Trials(store.engine).configure(
+                actor.id, positive_id(raw_revision), state == "on", plan_id, days,
+            )
+        except (TrialConflict, ValueError):
+            await message.answer("Укажите актуальную версию, опубликованный тариф и срок в днях.")
+        else:
+            await message.answer("Настройки сохранены.", reply_markup=keyboard(
+                ("Пробный доступ", "admin:trial"), ADMIN_HOME,
+            ))
 
     @router.message(Command("notice_edit"))
     async def edit_notice(message: Message) -> None:
@@ -494,6 +525,8 @@ def build_router(
         notice = "\nОплата подтверждена. Подключение готовится." if pending else ""
         if manual_pending:
             notice += "\nРучная выдача подписки в обработке."
+        if await Trials(store.engine).pending(user_id):
+            notice += "\nПробный доступ готовится."
         if subscription is None:
             text = notice.strip() or "У вас пока нет подписки."
             await message.answer(text, reply_markup=keyboard(HOME))
@@ -531,9 +564,9 @@ def build_router(
             )
 
     @router.callback_query(F.data.regexp(
-        r"\Avpn:(?:home|subscription|instructions|support|config|qr|news|news:on|news:off|"
+        r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|news|news:on|news:off|"
         r"admin|admin:overview|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
-        r"admin:notices(?::(?:payment|ready|reminder|expired))?|"
+        r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired))?|"
         r"(?:admin:)?catalog:[0-9]{1,9}|admin:new|admin:plan:[0-9]{1,19}|"
         r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01]|"
         r"admin:users:[0-9]{1,9}|admin:user:[0-9]{1,16}|"
@@ -559,6 +592,32 @@ def build_router(
             await show_home(message, user_id)
         elif action == "admin":
             await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+        elif action == "trial":
+            try:
+                result = await Trials(store.engine).request(user_id)
+                text = {
+                    "pending": "Готовим пробный доступ. Статус можно проверить в подписке.",
+                    "used": "Пробный доступ для этого аккаунта уже выдан.",
+                    "review": "Заявка на пробный доступ требует проверки.",
+                }[result]
+            except TrialConflict:
+                text = "Пробный доступ для этого аккаунта сейчас недоступен."
+            await message.answer(
+                text, reply_markup=keyboard(("Моя подписка", "subscription"), HOME),
+            )
+        elif action == "admin:trial":
+            rule = await Trials(store.engine).rule()
+            if rule is None:
+                await message.answer("Настройки пробного доступа недоступны.")
+                return
+            revision = rule["revision"]
+            state = "включён" if rule["enabled"] else "выключен"
+            await message.answer(
+                f"Пробный доступ {state}.\n"
+                f'/trial_settings {revision} on ID_ТАРИФА ДНИ\n'
+                f'/trial_settings {revision} off',
+                reply_markup=keyboard(ADMIN_HOME),
+            )
         elif action == "news":
             await message.answer(
                 "Новости и предложения — только с вашего согласия.",

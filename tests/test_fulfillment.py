@@ -1,3 +1,4 @@
+import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -7,6 +8,7 @@ from uuid import uuid4
 import pytest
 import sqlalchemy as sa
 from cryptography.fernet import Fernet
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from tudasudavpn.bot_store import metadata as bot_metadata
 from tudasudavpn.bot_store import plans, subscriptions, users
@@ -15,6 +17,7 @@ from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, metadata
 from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import Billing, Payment, orders, outbox
+from tudasudavpn.trials import TrialConflict, Trials, trial_rule, trials
 
 
 class Stage:
@@ -253,6 +256,56 @@ def test_manual_only_worker_leaves_paid_order_queued_without_provider(stage):
     assert worker.process_manual(grant_id) == "complete"
     assert worker.process(order_id) == "payments_disabled"
     assert stage.job(order_id)["node_revision"] is None
+    stage.provider.get.assert_not_called()
+
+
+def test_trial_cannot_repeat_and_waits_for_real_node_ack(stage):
+    with stage.engine.begin() as db:
+        db.execute(trial_rule.insert().values(id=1))
+    stage.pay(456)
+
+    async def eligibility():
+        engine = create_async_engine(stage.engine.url, hide_parameters=True)
+        isolated = engine.execution_options(
+            schema_translate_map=stage.engine.get_execution_options()["schema_translate_map"],
+        )
+        service = Trials(isolated)
+        try:
+            with pytest.raises(TrialConflict):
+                await service.request(123)
+            await service.configure(999, 1, True, stage.plan_id, 3)
+            with pytest.raises(TrialConflict):
+                await service.configure(999, 1, False, None, None)
+            with pytest.raises(TrialConflict):
+                await service.request(456)
+            results = await asyncio.gather(*(service.request(123) for _ in range(4)))
+            assert results == ["pending"] * 4
+        finally:
+            await engine.dispose()
+
+    asyncio.run(eligibility())
+    worker = Fulfillment(None, stage.control, stage.cipher, stage.worker.pool)
+    assert worker.run_due() == 1
+    assert worker.process_trial(123) == "waiting_ack"
+    assert stage.subscription() is None
+    snapshot = stage.ack()
+    assert len(snapshot.credentials) == 1
+    assert worker.process_trial(123) == "complete"
+    assert snapshot.credentials[0].expires_at == stage.subscription()["expires_at"].timestamp()
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(trials)) == 1
+
+    async def no_second_trial():
+        engine = create_async_engine(stage.engine.url, hide_parameters=True)
+        try:
+            isolated = engine.execution_options(
+                schema_translate_map=stage.engine.get_execution_options()["schema_translate_map"],
+            )
+            assert await Trials(isolated).request(123) == "used"
+        finally:
+            await engine.dispose()
+
+    asyncio.run(no_second_trial())
     stage.provider.get.assert_not_called()
 
 

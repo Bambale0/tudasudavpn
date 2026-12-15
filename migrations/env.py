@@ -10,10 +10,12 @@ from tudasudavpn.customer_admin import access_events
 from tudasudavpn.fulfillment import metadata as fulfillment_metadata
 from tudasudavpn.notices import rules
 from tudasudavpn.payments import orders
+from tudasudavpn.trials import trials
 
 assert orders.metadata is bot_metadata and access_events.metadata is bot_metadata
 assert campaigns.metadata is bot_metadata
 assert rules.metadata is bot_metadata
+assert trials.metadata is bot_metadata
 metadata = [control_metadata, bot_metadata, fulfillment_metadata]
 
 url = os.environ["DATABASE_URL"]

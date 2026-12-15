@@ -17,6 +17,7 @@ from tudasudavpn.bot_store import subscriptions, users
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import Billing, billing_from_env, orders, outbox
+from tudasudavpn.trials import has_access_history, trials
 from tudasudavpn.vpn import Credential
 
 log = logging.getLogger(__name__)
@@ -31,6 +32,13 @@ assignments = sa.Table(
               server_default=sa.func.now()),
 )
 sa.Index("ix_vpn_assignments_node_id", assignments.c.node_id)
+
+
+def prepared_trial(user_id: int):
+    return sa.exists(sa.select(1).where(
+        trials.c.user_id == user_id, trials.c.node_revision.is_not(None),
+        trials.c.processed_at.is_(None),
+    ))
 
 
 @dataclass(frozen=True)
@@ -172,6 +180,8 @@ class Fulfillment:
             ).with_for_update()).mappings().one()
             if customer["blocked"]:
                 return self._review(db, order_id, "customer_blocked")
+            if db.scalar(sa.select(prepared_trial(user_id))):
+                return "waiting_previous_trial"
             other_pending = db.scalar(sa.select(sa.exists(
                 sa.select(1).select_from(orders.join(outbox)).where(
                     orders.c.user_id == user_id, outbox.c.order_id != order_id,
@@ -288,6 +298,8 @@ class Fulfillment:
                 return "review"
             if customer["blocked"]:
                 return review("customer_blocked")
+            if db.scalar(sa.select(prepared_trial(user_id))):
+                return "waiting_previous_trial"
             if db.scalar(sa.select(sa.exists(sa.select(1).select_from(orders.join(outbox)).where(
                 orders.c.user_id == user_id, outbox.c.node_revision.is_not(None),
                 outbox.c.processed_at.is_(None),
@@ -298,6 +310,30 @@ class Fulfillment:
             if customer["access_revision"] != expected:
                 return review("customer_access_changed")
             return self._advance(db, job, job, grants, grants.c.id, grant_id)
+
+    def process_trial(self, user_id: int) -> str:
+        with self.engine.begin() as db:
+            trial = db.execute(sa.select(trials).where(
+                trials.c.user_id == user_id,
+            ).with_for_update()).mappings().one_or_none()
+            if trial is None:
+                return "waiting_trial"
+            if trial["processed_at"] is not None:
+                return "complete"
+            if trial["review_reason"] is not None:
+                return "review"
+            customer = db.execute(sa.select(users).where(
+                users.c.id == user_id,
+            ).with_for_update()).mappings().one()
+            preparing = trial["node_revision"] is None
+            expected = trial["access_revision"] + (not preparing)
+            if (customer["blocked"] or customer["access_revision"] != expected
+                    or (preparing and db.scalar(sa.select(has_access_history(user_id))))):
+                db.execute(trials.update().where(trials.c.user_id == user_id).values(
+                    review_reason="trial_customer_access_changed",
+                ))
+                return "review"
+            return self._advance(db, trial, trial, trials, trials.c.user_id, user_id)
 
     def _advance(self, db, row, job, job_table, job_key, job_id) -> str:
         """Shared desired-state and fresh ACK transition for paid and manual requests."""
@@ -410,7 +446,11 @@ class Fulfillment:
                                  ~refunded, outbox.c.processed_at.is_(None))
         manual = self._run_due(grants, grants.c.id, self.process_manual, limit, retry_seconds,
                                grants.c.confirmed_at.is_not(None), grants.c.processed_at.is_(None))
-        return paid + manual + refunds
+        trial = self._run_due(
+            trials, trials.c.user_id, self.process_trial, limit, retry_seconds,
+            trials.c.processed_at.is_(None),
+        )
+        return paid + manual + refunds + trial
 
     def _run_due(self, table, key, process, limit, retry_seconds, *conditions) -> int:
         if not 1 <= limit <= 100 or not 1 <= retry_seconds <= 3600:
