@@ -166,7 +166,9 @@ def build_router(
              f"admin:access:{user.id}:{user.access_revision}:{action}"),
         ]
         if card.assigned or (card.expires_at and not card.revoked):
-            buttons.append(("Отозвать ключ", f"admin:access:{user.id}:{user.access_revision}:revoke"))
+            buttons.append((
+                "Отозвать ключ", f"admin:access:{user.id}:{user.access_revision}:revoke",
+            ))
         buttons.extend([("Пользователи", "admin:users:0"), ADMIN_HOME])
         await message.answer("\n".join(lines), reply_markup=keyboard(*buttons))
 
