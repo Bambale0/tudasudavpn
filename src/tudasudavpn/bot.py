@@ -59,6 +59,15 @@ def positive_id(raw: str) -> int:
     return value
 
 
+def parse_rub(raw: str) -> int:
+    whole, sep, fraction = raw.partition(".")
+    if (not whole.isascii() or not whole.isdecimal() or len(whole) > 16
+            or (sep and (not fraction.isascii() or not fraction.isdecimal()
+                         or len(fraction) > 2))):
+        raise ValueError
+    return positive_id(str(int(whole) * 100 + int(fraction.ljust(2, "0") or "0")))
+
+
 def parse_terms(raw: str) -> PlanTerms:
     name, days, stars = (part.strip() for part in raw.split("|"))
     return PlanTerms(name, positive_id(days), positive_id(stars))
@@ -122,12 +131,16 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
 
     async def show_plan(message: Message, plan: Plan) -> None:
         visible = "Опубликован" if plan.published else "Скрыт"
+        rub = plan.price_kopecks
+        rub_label = "не задана" if rub is None else f"{rub // 100}.{rub % 100:02d} ₽"
         target = 0 if plan.published else 1
         await message.answer(
             f"Тариф #{plan.id}\n{plan.name}\n{plan.duration_days} дн. · {plan.price_stars} ⭐\n"
             f"Статус: {visible}\n\n"
             "Для изменения отправьте команду:\n"
-            f"/plan_edit {plan.id} {plan.revision} | Название | Дней | Звёзд",
+            f"/plan_edit {plan.id} {plan.revision} | Название | Дней | Звёзд\n"
+            f"Цена для сайта: {rub_label}\n"
+            f"/plan_rub {plan.id} {plan.revision} 1000.00",
             reply_markup=keyboard(
                 ("Скрыть" if plan.published else "Опубликовать",
                  f"admin:vis:{plan.id}:{plan.revision}:{target}"),
@@ -136,7 +149,7 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
             ),
         )
 
-    @router.message(Command("plan_create", "plan_edit"))
+    @router.message(Command("plan_create", "plan_edit", "plan_rub"))
     async def change_plan(message: Message) -> None:
         actor = message.from_user
         if actor is None or not is_private(message, actor.id):
@@ -146,9 +159,15 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
             return
         try:
             command, arguments = (message.text or "").split(maxsplit=1)
-            if command.split("@", 1)[0] == "/plan_create":
+            command = command.split("@", 1)[0]
+            if command == "/plan_create":
                 result = await store.create_plan(
                     actor.id, message.message_id, parse_terms(arguments),
+                )
+            elif command == "/plan_rub":
+                raw_id, raw_revision, raw_price = arguments.split()
+                result = await store.set_rub_price(
+                    actor.id, positive_id(raw_id), positive_id(raw_revision), parse_rub(raw_price),
                 )
             else:
                 identity, raw_terms = arguments.split("|", 1)
