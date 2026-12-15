@@ -1,9 +1,10 @@
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB, insert
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 metadata = sa.MetaData()
 users = sa.Table(
@@ -173,9 +174,20 @@ class BotStore:
             )).one_or_none()
         return Plan(*row) if row else None
 
-    async def create_plan(self, actor_id: int, message_id: int, terms: PlanTerms) -> Plan:
+    @asynccontextmanager
+    async def _transaction(self, db: AsyncConnection | None = None):
+        if db is not None:
+            yield db
+        else:
+            async with self.engine.begin() as connection:
+                yield connection
+
+    async def create_plan(
+        self, actor_id: int, message_id: int, terms: PlanTerms, *,
+        db: AsyncConnection | None = None,
+    ) -> Plan:
         request = f"{actor_id}:{message_id}"
-        async with self.engine.begin() as connection:
+        async with self._transaction(db) as connection:
             statement = insert(plans).values(
                 **asdict(terms), creation_request=request,
             ).on_conflict_do_nothing(
@@ -196,8 +208,9 @@ class BotStore:
 
     async def _change_plan(
         self, actor_id: int, plan_id: int, revision: int, action: str, values: dict,
+        *, db: AsyncConnection | None = None,
     ) -> Plan:
-        async with self.engine.begin() as connection:
+        async with self._transaction(db) as connection:
             row = (await connection.execute(
                 sa.select(*plan_columns()).where(plans.c.id == plan_id).with_for_update()
             )).one_or_none()
@@ -218,16 +231,18 @@ class BotStore:
 
     async def edit_plan(
         self, actor_id: int, plan_id: int, revision: int, terms: PlanTerms,
+        *, db: AsyncConnection | None = None,
     ) -> Plan:
-        return await self._change_plan(actor_id, plan_id, revision, "edit", asdict(terms))
+        return await self._change_plan(actor_id, plan_id, revision, "edit", asdict(terms), db=db)
 
     async def set_rub_price(
         self, actor_id: int, plan_id: int, revision: int, kopecks: int,
+        *, db: AsyncConnection | None = None,
     ) -> Plan:
         if type(kopecks) is not int or not 1 <= kopecks <= 2**63 - 1:
             raise ValueError("Invalid RUB price")
         return await self._change_plan(
-            actor_id, plan_id, revision, "edit_rub_price", {"price_kopecks": kopecks},
+            actor_id, plan_id, revision, "edit_rub_price", {"price_kopecks": kopecks}, db=db,
         )
 
     async def set_plan_visibility(

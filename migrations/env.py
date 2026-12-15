@@ -3,6 +3,7 @@ import os
 from alembic import context
 from sqlalchemy import create_engine, pool
 
+from tudasudavpn.admin_drafts import drafts
 from tudasudavpn.bot_store import metadata as bot_metadata
 from tudasudavpn.broadcasts import campaigns
 from tudasudavpn.content import content_items
@@ -28,6 +29,7 @@ assert content_items.metadata is bot_metadata
 assert links.metadata is bot_metadata
 assert promotions.metadata is bot_metadata
 assert awards.metadata is bot_metadata
+assert drafts.metadata is bot_metadata
 metadata = [control_metadata, bot_metadata, fulfillment_metadata]
 
 url = os.environ["DATABASE_URL"]

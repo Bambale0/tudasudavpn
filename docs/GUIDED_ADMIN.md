@@ -1,0 +1,23 @@
+# Guided Telegram administration
+
+Tariff creation, editing and RUB pricing now have guided input from their
+cards. The admin enters one value at a time by replying to the bot's prompt.
+Before saving, the exact terms are shown; save and discard buttons are
+bound to the actor's current draft UUID. Hidden-by-default creation and the
+existing publication confirmation remain unchanged. The draft and tariff
+write commit together, with the original tariff revision and audit rules.
+A stale revision, repeated save or replaced draft never overwrites newer data.
+
+User search opens a Telegram ID prompt. Broadcast creation selects the
+audience by button, collects the text, and opens the existing audience
+preview/confirmation; it never sends a broadcast from the input step.
+Old commands still work for compatibility. /cancel abandons pending input.
+Each prompt is valid for 15 minutes and is bound to the exact bot reply ID
+and actor. Only private allowlisted administrators can start, answer or
+confirm these flows. A lost response may require opening the relevant
+card again, not repeating a financial operation. An abandoned draft is
+replaced on the next wizard start; at most one row per administrator.
+
+This PR covers these specific flows, not a complete bot UX audit. Manual
+grants, server settings, promo/referral rules, support and content commands
+remain follow-up work. No deployment or real payments are enabled here.

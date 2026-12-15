@@ -12,6 +12,7 @@ from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
     CopyTextButton,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -22,6 +23,7 @@ from dotenv import load_dotenv
 from qrcode.image.pure import PyPNGImage
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from tudasudavpn.admin_drafts import AdminDrafts, DraftConflict
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
 from tudasudavpn.config import Settings, can_admin
@@ -594,6 +596,143 @@ def build_router(
             return
         await show_node(message, node_id)
 
+    def admin_drafts():
+        return AdminDrafts(store.engine)
+
+    prompts = {
+        "name": "Введите название тарифа.",
+        "days": "Введите срок подписки в днях (целое число).",
+        "stars": "Введите цену в Telegram Stars (целое число).",
+        "rub": "Введите цену для сайта в рублях, например 1000 или 1000.50.",
+        "user": "Введите числовой Telegram ID пользователя.",
+        "body": "Введите текст рассылки (до 3400 символов).",
+    }
+
+    async def ask_input(message: Message, row, prefix: str = ""):
+        current = row["data"].get(row["step"])
+        hint = f"\nТекущее значение: {current}" if current is not None else ""
+        sent = await message.answer(
+            f"{prefix}{prompts[row['step']]}{hint}\nДля отмены: /cancel",
+            reply_markup=ForceReply(selective=True, input_field_placeholder="Введите значение"),
+            parse_mode=None,
+        )
+        await admin_drafts().prompt(
+            row["actor_id"], row["id"], row["step"], sent.message_id,
+        )
+
+    @router.message(Command("cancel"))
+    async def cancel_input(message: Message):
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            return
+        await admin_drafts().cancel(actor.id)
+        await message.answer("Ввод отменён.", reply_markup=ADMIN_MENU)
+
+    async def input_preview(message: Message, row):
+        data = row["data"]
+        if row["kind"] == "plan_rub":
+            rub = data["kopecks"]
+            summary = f"Цена для сайта: {rub // 100}.{rub % 100:02d} ₽"
+        else:
+            summary = f"{data['name']}\n{data['days']} дн. · {data['stars']} ⭐"
+        if row["kind"] == "plan_new":
+            summary += "\nНовый тариф будет скрыт до публикации."
+        await message.answer(
+            f"Проверьте изменения:\n\n{summary}", parse_mode=None,
+            reply_markup=keyboard(
+                ("Сохранить", f"admin:dsave:{row['id'].hex}"),
+                ("Отмена", f"admin:dcancel:{row['id'].hex}"),
+            ),
+        )
+
+    async def start_input(message: Message, actor: int, kind: str, step: str, data: dict):
+        row = await admin_drafts().begin(actor, kind, step, data)
+        await ask_input(message, row)
+
+    async def apply_input(db, row):
+        data, actor = row["data"], row["actor_id"]
+        if row["kind"] == "plan_rub":
+            return await store.set_rub_price(
+                actor, data["plan_id"], data["revision"], data["kopecks"], db=db,
+            )
+        terms = PlanTerms(data["name"], data["days"], data["stars"])
+        if row["kind"] == "plan_new":
+            return await store.create_plan(actor, data["message_id"], terms, db=db)
+        if row["kind"] == "plan_edit":
+            return await store.edit_plan(
+                actor, data["plan_id"], data["revision"], terms, db=db,
+            )
+        raise DraftConflict
+
+    @router.message(F.text, ~F.text.startswith("/"), F.reply_to_message)
+    async def guided_input(message: Message):
+        actor, reply = message.from_user, message.reply_to_message
+        if (actor is None or not is_private(message, actor.id)
+                or not can_admin(actor.id, message.chat.type, settings.admin_ids)
+                or reply is None or reply.from_user is None
+                or reply.from_user.id != message.bot.id
+                or (message.text or "").startswith("/")):
+            return
+        row = await admin_drafts().read_reply(actor.id, reply.message_id)
+        if row is None:
+            await message.answer("Запрос устарел. Откройте нужный раздел заново.",
+                                 reply_markup=ADMIN_MENU)
+            return
+        data = dict(row["data"])
+        raw = (message.text or "").strip()
+        step = row["step"]
+        try:
+            if step == "user":
+                target = positive_id(raw)
+                if target >= 2**52:
+                    raise ValueError
+                await admin_drafts().advance(row, "done", {})
+                await admin_drafts().cancel(actor.id, row["id"])
+                await show_customer(message, target)
+                return
+            if step == "body":
+                if not raw or len(raw.encode("utf-16-le")) > 6800:
+                    raise ValueError
+                # Broadcast draft already snapshots the audience and is idempotent.
+                # It is never sent here: its existing confirmation remains mandatory.
+                await admin_drafts().advance(row, "done", {})
+                campaign_id = await broadcasts().draft(
+                    actor.id, message.message_id, data["segment"], raw,
+                )
+                await admin_drafts().cancel(actor.id, row["id"])
+                await show_broadcast(message, actor.id, campaign_id)
+                return
+            if step == "name":
+                PlanTerms(raw, 1, 1)
+                data["name"], next_step = raw, "days"
+            elif step == "days":
+                days = positive_id(raw)
+                PlanTerms(data["name"], days, 1)
+                data["days"], next_step = days, "stars"
+            elif step == "stars":
+                stars = positive_id(raw)
+                PlanTerms(data["name"], data["days"], stars)
+                data.update(stars=stars, message_id=message.message_id)
+                next_step = "confirm"
+            elif step == "rub":
+                data["kopecks"], next_step = parse_rub(raw), "confirm"
+            else:
+                raise DraftConflict
+            updated = await admin_drafts().advance(row, next_step, data)
+            if next_step == "confirm":
+                await input_preview(message, updated)
+            else:
+                await ask_input(message, updated)
+        except ValueError:
+            await message.answer(
+                "Неверное значение. Ответьте ещё раз на исходный запрос или /cancel.",
+            )
+        except (DraftConflict, BroadcastConflict):
+            await message.answer("Запрос изменился. Откройте раздел заново.",
+                                 reply_markup=ADMIN_MENU)
+
     async def show_customers(message: Message, page: int) -> None:
         rows = await customer_admin().list_users(page * PAGE_SIZE, PAGE_SIZE + 1)
         buttons = [
@@ -604,10 +743,9 @@ def build_router(
             buttons.append(("Назад", f"admin:users:{page - 1}"))
         if len(rows) > PAGE_SIZE:
             buttons.append(("Далее", f"admin:users:{page + 1}"))
-        buttons.append(ADMIN_HOME)
+        buttons.extend([("🔎 Найти пользователя", "admin:find"), ADMIN_HOME])
         await message.answer(
-            "Пользователи\nПоиск: /user Telegram_ID" if rows else
-            "На странице нет пользователей.\nПоиск: /user Telegram_ID",
+            "Пользователи" if rows else "На странице нет пользователей.",
             reply_markup=keyboard(*buttons),
         )
 
@@ -752,11 +890,10 @@ def build_router(
         await message.answer(
             f"Тариф #{plan.id}\n{plan.name}\n{plan.duration_days} дн. · {plan.price_stars} ⭐\n"
             f"Статус: {visible}\n\n"
-            "Для изменения отправьте команду:\n"
-            f"/plan_edit {plan.id} {plan.revision} | Название | Дней | Звёзд\n"
-            f"Цена для сайта: {rub_label}\n"
-            f"/plan_rub {plan.id} {plan.revision} 1000.00",
+            f"Цена для сайта: {rub_label}",
             reply_markup=keyboard(
+                ("Редактировать тариф", f"admin:pe:{plan.id}:{plan.revision}"),
+                ("Изменить цену ₽", f"admin:pr:{plan.id}:{plan.revision}"),
                 ("Скрыть" if plan.published else "Опубликовать",
                  f"admin:vis:{plan.id}:{plan.revision}:{target}"),
                 ("Все тарифы", "admin:catalog:0"),
@@ -861,6 +998,8 @@ def build_router(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|"
         r"news|news:on|news:off|"
         r"referral|admin:referrals:[0-9]{1,9}|admin:ref[pc]:[0-9]{1,16}:[0-9a-f]{32}|"
+        r"admin:find|admin:p[er]:[0-9]{1,19}:[0-9]{1,19}|"
+        r"admin:d(?:save|cancel):[0-9a-f]{32}|admin:bnew:(?:all|active|inactive)|"
         r"sub_link|sub_link_(?:rotate|confirm):[0-9]{1,19}|"
         r"key_(?:reissue|confirm):[0-9]{1,19}|"
         r"admin|admin:overview|admin:promos|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
@@ -1078,11 +1217,12 @@ def build_router(
             recent = await broadcasts().recent(user_id)
             buttons = [(f"{item.segment} · {item.status}", f"admin:bc:{item.id.hex}")
                        for item in recent]
+            buttons = [
+                (f"➕ {label}", f"admin:bnew:{segment}") for segment, label in SEGMENTS.items()
+            ] + buttons
             buttons.append(ADMIN_HOME)
             await message.answer(
-                "Рассылки\n/broadcast all Текст — все подписавшиеся на новости\n"
-                "/broadcast active Текст — активные подписчики VPN\n"
-                "/broadcast inactive Текст — без активной подписки VPN\n"
+                "Рассылки\nВыберите аудиторию новой рассылки.\n"
                 "Отправка только после подтверждения.",
                 reply_markup=keyboard(*buttons),
             )
@@ -1209,11 +1349,42 @@ def build_router(
                     reply_markup=keyboard(("Открыть карточку", f"admin:user:{target}")),
                 )
         elif action == "admin:new":
-            await message.answer(
-                "Новый тариф будет скрыт до публикации.\n"
-                "Отправьте: /plan_create Название | Дней | Звёзд",
-                reply_markup=keyboard(("Все тарифы", "admin:catalog:0")),
-            )
+            await start_input(message, user_id, "plan_new", "name", {})
+        elif action == "admin:find":
+            await start_input(message, user_id, "user_search", "user", {})
+        elif action.startswith("admin:bnew:"):
+            segment = action.rsplit(":", 1)[1]
+            await start_input(message, user_id, "broadcast", "body", {"segment": segment})
+        elif action.startswith(("admin:pe:", "admin:pr:")):
+            _, mode, raw_id, raw_revision = action.split(":")
+            try:
+                plan = await store.plan(positive_id(raw_id))
+                if plan is None or plan.revision != positive_id(raw_revision):
+                    raise PlanConflict
+                data = {"plan_id": plan.id, "revision": plan.revision,
+                        "name": plan.name, "days": plan.duration_days, "stars": plan.price_stars}
+                await start_input(
+                    message, user_id, "plan_edit" if mode == "pe" else "plan_rub",
+                    "name" if mode == "pe" else "rub", data,
+                )
+            except (ValueError, PlanConflict):
+                await message.answer("Тариф изменился. Откройте актуальную карточку.",
+                                     reply_markup=keyboard(("Все тарифы", "admin:catalog:0")))
+        elif action.startswith(("admin:dsave:", "admin:dcancel:")):
+            _, mode, raw_id = action.split(":")
+            draft_id = UUID(hex=raw_id)
+            if mode == "dcancel":
+                await admin_drafts().cancel(user_id, draft_id)
+                await message.answer("Изменения отменены.", reply_markup=ADMIN_MENU)
+            else:
+                try:
+                    plan = await admin_drafts().finish(user_id, draft_id, apply_input)
+                    await show_plan(message, plan)
+                except (DraftConflict, PlanConflict, ValueError):
+                    await message.answer(
+                        "Черновик устарел или уже обработан. Откройте актуальный тариф.",
+                        reply_markup=keyboard(("Все тарифы", "admin:catalog:0")),
+                    )
         elif action.startswith(("admin:plan:", "admin:vis:", "admin:apply:")):
             try:
                 parts = action.split(":")

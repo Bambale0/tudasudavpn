@@ -67,3 +67,6 @@ See [customer administration](docs/CUSTOMERS.md) for user search, orders and acc
 See [broadcasts](docs/BROADCASTS.md) for opt-in campaigns and delivery controls.
 
 See [referral program](docs/REFERRALS.md) for controlled invitation bonuses.
+
+See [guided administration](docs/GUIDED_ADMIN.md) for button-driven tariff,
+customer search and broadcast workflows. Legacy commands remain supported.
