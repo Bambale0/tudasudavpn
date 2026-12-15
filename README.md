@@ -1,25 +1,56 @@
 # tuda suda VPN
 
-Independent Telegram VPN service. This initial PR is a bootstrap, not a production VPN service.
+Independent Telegram VPN service backed by PostgreSQL.
 
 ## Run locally
 
-Requires Python 3.12+. Create a virtual environment and install:
+Requires Python 3.12+ and PostgreSQL. Create a virtual environment and install:
 
 ```sh
 python -m venv .venv
 # Activate the virtual environment for your OS.
 pip install -e '.[dev]'
 cp .env.example .env
-# Set BOT_TOKEN and ADMIN_IDS locally. Never commit .env.
+```
+
+Set `BOT_TOKEN`, `ADMIN_IDS` (comma-separated Telegram user IDs), and `DATABASE_URL`
+(`postgresql+psycopg://...`) in the local environment or ignored `.env` file.
+Export `DATABASE_URL` in the shell for Alembic, then run:
+
+```sh
+alembic upgrade head
 python -m tudasudavpn.bot
 ```
 
-/start reports that the service is not launched. /admin is available only in a private chat to IDs explicitly configured in ADMIN_IDS. This initial command has no business mutations. No payment or VPN provisioning is enabled.
+## Telegram menus
+
+- `/start` registers the Telegram ID once and opens the private menu with tariffs,
+  subscription status, connection instructions, and support.
+- `/admin` opens a private menu for IDs in `ADMIN_IDS`. It shows registered user,
+  published tariff, and active subscription counts, plus the full tariff catalog.
+  Every admin button checks the allowlist again.
+
+The database starts with an empty catalog. Set `name`, `duration_days`, and
+`price_stars` on rows in `vpn_plans`. Set `published` to true to show a plan to
+users. Store the support contact in `bot_settings` with the key `support_contact`.
+The catalog is informational. Payment, tariff editing in Telegram, and VPN
+provisioning belong to later roadmap stages.
+
+The subscription menu reads the current `vpn_subscriptions` row for the caller.
+It shows the saved plan name and expiry. To enable config and QR delivery for
+an existing VPN entitlement, the provisioning system must supply an unexpired,
+unrevoked row and encrypt its single VLESS URI with Fernet before saving it in
+`encrypted_config`. The URI must contain only printable ASCII without spaces
+and be at most 1024 bytes. Supply the matching, dedicated Fernet key through
+`VPN_CONFIG_KEY` in the bot's secret environment. The bot checks the entitlement
+again on every download or QR request.
+
+## Checks
 
 ```sh
-pytest
 ruff check .
+pytest -q
 ```
 
-See [roadmap](docs/ROADMAP.md). Existing LICENSE is preserved.
+Set `TEST_DATABASE_URL` to a disposable migrated PostgreSQL database to include
+integration tests. See [roadmap](docs/ROADMAP.md).
