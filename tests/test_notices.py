@@ -12,6 +12,7 @@ from tudasudavpn.bot_store import metadata, plans, subscriptions, users
 from tudasudavpn.notice_worker import NoticeWorker
 from tudasudavpn.notices import KINDS, NoticeConflict, jobs, rules
 from tudasudavpn.payments import orders, outbox
+from tudasudavpn.support import Support, messages
 
 
 def test_notice_delivery_observes_distinct_events_renewals_and_refunds():
@@ -42,7 +43,7 @@ def test_notice_delivery_observes_distinct_events_renewals_and_refunds():
                 ).returning(plans.c.id))).scalar_one()
                 await db.execute(rules.insert(), [
                     {"kind": kind, "offset_hours": 24 if kind == "reminder" else 0,
-                     "body": kind + " {plan}"}
+                     "body": kind if kind == "support_reply" else kind + " {plan}"}
                     for kind in KINDS
                 ])
                 await db.execute(subscriptions.insert(), [
@@ -62,7 +63,8 @@ def test_notice_delivery_observes_distinct_events_renewals_and_refunds():
                 ))
             for kind in KINDS:
                 await worker.notices.edit(
-                    999, kind, 1, True, 24 if kind == "reminder" else 0, kind + " {plan}",
+                    999, kind, 1, True, 24 if kind == "reminder" else 0,
+                    kind if kind == "support_reply" else kind + " {plan}",
                 )
             with pytest.raises(NoticeConflict):
                 await worker.notices.edit(999, "payment", 1, False, 0, "Paid {plan}")
@@ -97,6 +99,67 @@ def test_notice_delivery_observes_distinct_events_renewals_and_refunds():
                 assert await db.scalar(sa.select(jobs.c.status).where(jobs.c.kind == "ready")) == (
                     "unknown"
                 )
+        finally:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_support_notice_deduplicates_without_exposing_ticket_body():
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("PostgreSQL integration database not configured")
+
+    async def scenario():
+        engine = create_async_engine(url, hide_parameters=True)
+        schema = f"support_notice_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        bot = AsyncMock()
+        worker = NoticeWorker(isolated, bot)
+        support = Support(isolated)
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(metadata.create_all)
+                await db.execute(users.insert(), [{"id": uid} for uid in (101, 102)])
+                await db.execute(rules.insert().values(
+                    kind="support_reply", offset_hours=0, body="Ответ поддержки",
+                ))
+            old = await support.open(101, 1, "Тема", "Первое обращение")
+            await support.reply(999, 2, old, 1, "Старый ответ", admin=True)
+            async with isolated.begin() as db:
+                await db.execute(messages.update().values(
+                    created_at=sa.func.now() - timedelta(hours=2),
+                ))
+            await worker.notices.edit(999, "support_reply", 1, True, 0, "Ответ поддержки")
+            with pytest.raises(ValueError):
+                await worker.notices.edit(999, "support_reply", 2, True, 0, "{plan}")
+            await worker.notices.enqueue()
+            async with isolated.connect() as db:
+                assert await db.scalar(sa.select(sa.func.count()).select_from(jobs)) == 0
+            await support.reply(101, 3, old, 2, "Уточнение", admin=False)
+            await support.reply(999, 4, old, 3, "Личный текст ответа", admin=True)
+            second = await support.open(102, 5, "Другая тема", "Вопрос")
+            await support.reply(999, 6, second, 1, "Другой текст", admin=True)
+            await asyncio.gather(worker.notices.enqueue(), worker.notices.enqueue())
+            async with isolated.begin() as db:
+                assert await db.scalar(sa.select(sa.func.count()).select_from(jobs)) == 2
+                await db.execute(users.update().where(users.c.id == 102).values(blocked=True))
+            for _ in range(3):
+                await worker.deliver()
+            bot.send_message.assert_awaited_once()
+            call = bot.send_message.await_args
+            assert call.args == (101, "Ответ поддержки")
+            assert call.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "vpn:tickets:0"
+            await worker.notices.enqueue()
+            await worker.deliver()
+            assert bot.send_message.await_count == 1
+            async with isolated.connect() as db:
+                statuses = dict((await db.execute(sa.select(jobs.c.user_id, jobs.c.status))).all())
+                assert statuses == {101: "sent", 102: "skipped"}
         finally:
             async with engine.begin() as db:
                 await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))

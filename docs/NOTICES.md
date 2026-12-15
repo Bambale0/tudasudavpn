@@ -23,3 +23,8 @@ For an authorized staging test, configure the test bot and database, enable the
 specific rules in the admin menu and run python -m tudasudavpn.notice_worker
 with SERVICE_NOTICES_ENABLED=1. Set SERVICE_NOTICES_RATE to 1–10 messages
 per second and account for the broadcast worker's separate limit.
+
+Support reply notices are a separate rule, disabled by default, using the
+same worker and dedupe queue. A reply is eligible only after rule activation.
+The notification contains no ticket text or title and opens the caller's own
+support inbox. The rule has no template variables. Blocked users are skipped.
