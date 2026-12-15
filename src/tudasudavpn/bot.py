@@ -28,6 +28,7 @@ from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict
 from tudasudavpn.notices import LABELS, NoticeConflict, Notices
 from tudasudavpn.payments import pending_fulfillment
+from tudasudavpn.support import Support, TicketConflict
 from tudasudavpn.trials import TrialConflict, Trials
 
 PAGE_SIZE = 8
@@ -58,6 +59,7 @@ ADMIN_MENU = keyboard(
     ("Уведомления", "admin:notices"),
     ("Пробный доступ", "admin:trial"),
     ("Финансы", "admin:finance:day"),
+    ("Обращения", "admin:tickets:0"),
     HOME,
 )
 
@@ -130,6 +132,89 @@ def build_router(
 
     def broadcasts() -> Broadcasts:
         return Broadcasts(store.engine)
+
+    async def show_tickets(message: Message, user_id: int, offset: int, *, admin: bool) -> None:
+        rows = await Support(store.engine).list_tickets(
+            None if admin else user_id, offset, PAGE_SIZE + 1,
+        )
+        prefix = "admin:" if admin else ""
+        buttons = [(f'#{row["id"]} {row["title"][:32]}', f'{prefix}ticket:{row["id"]}:0')
+                   for row in rows[:PAGE_SIZE]]
+        if offset:
+            buttons.append(("Назад", f"{prefix}tickets:{max(0, offset - PAGE_SIZE)}"))
+        if len(rows) > PAGE_SIZE:
+            buttons.append(("Дальше", f"{prefix}tickets:{offset + PAGE_SIZE}"))
+        buttons.append(ADMIN_HOME if admin else HOME)
+        if admin:
+            text = "Открытые обращения" if rows else "Открытых обращений нет."
+        else:
+            text = ("Ваши обращения\n"
+                    "/ticket Тема | Сообщение — создать обращение. "
+                    "Пароли, VPN-ключи и данные карты отправлять не нужно.")
+        await message.answer(text, reply_markup=keyboard(*buttons))
+
+    async def show_ticket(
+        message: Message, user_id: int, ticket_id: int, offset: int, *, admin: bool,
+    ) -> None:
+        prefix = "admin:" if admin else ""
+        buttons = [("К списку", f"{prefix}tickets:0")]
+        try:
+            ticket, entries = await Support(store.engine).card(
+                ticket_id, None if admin else user_id, offset, 3,
+            )
+        except TicketConflict:
+            await message.answer("Обращение недоступно.", reply_markup=keyboard(*buttons))
+            return
+        state = "Закрыто" if ticket["closed_at"] else "Открыто"
+        lines = [f'#{ticket_id} · {ticket["title"]}', state]
+        if admin:
+            lines.append(f'Пользователь {ticket["user_id"]}')
+        for entry in reversed(entries[:2]):
+            author = "Поддержка" if entry["kind"] == "admin" else "Клиент"
+            lines.append(f'{author} · {entry["created_at"]:%d.%m %H:%M} UTC\n{entry["body"]}')
+        if len(entries) > 2:
+            buttons.insert(0, ("Более ранние", f"{prefix}ticket:{ticket_id}:{offset + 2}"))
+        if offset:
+            buttons.insert(0, ("Более новые", f"{prefix}ticket:{ticket_id}:{max(0, offset - 2)}"))
+        if ticket["closed_at"] is None:
+            revision = ticket["revision"]
+            command = "/ticket_reply" if admin else "/ticket_add"
+            lines.append(f"{command} {ticket_id} {revision} | Сообщение")
+            buttons.insert(0, ("Закрыть", f"{prefix}tclose:{ticket_id}:{revision}"))
+        await message.answer("\n\n".join(lines), reply_markup=keyboard(*buttons), parse_mode=None)
+
+    @router.message(Command("ticket", "ticket_add", "ticket_reply"))
+    async def write_ticket(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        raw = message.text or ""
+        command = raw.split(maxsplit=1)[0].split("@", 1)[0]
+        admin = command == "/ticket_reply"
+        if admin and not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            header, body = raw.split("|", 1)
+            support = Support(store.engine)
+            if command == "/ticket":
+                _, title = header.split(maxsplit=1)
+                await store.register(actor.id)
+                ticket_id = await support.open(actor.id, message.message_id, title, body)
+            else:
+                _, ticket, revision = header.split()
+                ticket_id = positive_id(ticket)
+                await support.reply(
+                    actor.id, message.message_id, ticket_id, positive_id(revision), body,
+                    admin=admin,
+                )
+        except (TicketConflict, ValueError):
+            await message.answer(
+                "Обращение не сохранено. Проверьте текст или откройте актуальную карточку.",
+                reply_markup=keyboard(("Обращения", "admin:tickets:0" if admin else "tickets:0")),
+            )
+            return
+        await show_ticket(message, actor.id, ticket_id, 0, admin=admin)
 
     @router.message(Command("expense"))
     async def record_expense(message: Message) -> None:
@@ -593,6 +678,9 @@ def build_router(
         r"admin|admin:overview|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
         r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired))?|"
         r"admin:finance(?:csv)?:(?:day|week|month)|"
+        r"(?:admin:)?tickets:[0-9]{1,9}|"
+        r"(?:admin:)?ticket:[0-9]{1,19}:[0-9]{1,9}|"
+        r"(?:admin:)?tclose:[0-9]{1,19}:[0-9]{1,19}|"
         r"(?:admin:)?catalog:[0-9]{1,9}|admin:new|admin:plan:[0-9]{1,19}|"
         r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01]|"
         r"admin:users:[0-9]{1,9}|admin:user:[0-9]{1,16}|"
@@ -618,6 +706,22 @@ def build_router(
             await show_home(message, user_id)
         elif action == "admin":
             await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+        elif action.startswith(("tickets:", "admin:tickets:")):
+            await show_tickets(message, user_id, int(action.rsplit(":", 1)[1]), admin=admin_action)
+        elif action.startswith(("ticket:", "admin:ticket:", "tclose:", "admin:tclose:")):
+            route, raw_id, suffix = action.removeprefix("admin:").split(":")
+            try:
+                ticket_id = positive_id(raw_id)
+                if route == "tclose":
+                    await Support(store.engine).close(
+                        user_id, ticket_id, positive_id(suffix), admin=admin_action,
+                    )
+                await show_ticket(
+                    message, user_id, ticket_id, int(suffix) if route == "ticket" else 0,
+                    admin=admin_action,
+                )
+            except (TicketConflict, ValueError):
+                await message.answer("Обращение недоступно или уже изменилось.")
         elif action.startswith(("admin:finance:", "admin:financecsv:")):
             period = action.rsplit(":", 1)[1]
             report = await Finance(store.engine).report(period)
@@ -882,8 +986,8 @@ def build_router(
             await send_config(message, user_id, qr=action == "qr")
         elif action == "support":
             contact = await store.support_contact()
-            await message.answer(contact or "Контакт поддержки пока не указан.",
-                                 reply_markup=keyboard(HOME))
+            await message.answer(contact or "Поддержка доступна через обращения.",
+                                 reply_markup=keyboard(("Мои обращения", "tickets:0"), HOME))
         elif action == "instructions":
             await message.answer(
                 "Установите клиент с поддержкой VLESS на телефон или компьютер. "
