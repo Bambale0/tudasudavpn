@@ -13,9 +13,8 @@ the payment; redirect only to the verified provider's checkout URL. No public
 checkout endpoint exists yet.
 
 Test shop only: set YOOKASSA_TEST_ENABLED=1, YOOKASSA_SHOP_ID and
-YOOKASSA_SECRET_KEY in the protected environment. The adapter rejects responses
-without test=true. Never use live credentials here; a live POST could create a
-real payment before a response is rejected. Run the separate worker via
+YOOKASSA_SECRET_KEY in the protected environment. The adapter rejects non-test-prefixed secrets before sending requests and
+responses without test=true. Use only a separately configured test shop. Run the separate worker via
 python -m tudasudavpn.payments. Run the webhook app with
 uvicorn tudasudavpn.payment_api:app_factory --factory behind HTTPS with request
 size/rate limits, no body logging and YooKassa source-IP verification at the

@@ -96,7 +96,7 @@ class Payment:
 class YooKassa:
     # Production credentials are deliberately unsupported until release gates pass.
     def __init__(self, shop_id: str, secret: str, *, transport=None):
-        if not shop_id or not secret:
+        if not shop_id or not secret.startswith("test_") or len(secret) <= 5:
             raise ValueError("YooKassa test credentials required")
         self.http = httpx.Client(
             base_url="https://api.yookassa.ru/v3",
@@ -241,8 +241,8 @@ class Billing:
                     ).values(status="review"))
                 return self.order(order_id)
             payment = self.provider.create(row)
-            if payment.order_id != order_id:
-                raise OrderConflict("Provider order ID mismatch")
+        if payment.order_id != order_id:
+            raise OrderConflict("Provider order ID mismatch")
         self.apply(payment)
         return self.order(order_id)
 
@@ -274,7 +274,8 @@ def billing_from_env() -> Billing:
     if os.environ.get("YOOKASSA_TEST_ENABLED") != "1":
         raise RuntimeError("YooKassa test integration is disabled")
     engine = sa.create_engine(os.environ["DATABASE_URL"], hide_parameters=True, pool_pre_ping=True)
-    return Billing(engine, YooKassa(os.environ["YOOKASSA_SHOP_ID"], os.environ["YOOKASSA_SECRET_KEY"]))
+    provider = YooKassa(os.environ["YOOKASSA_SHOP_ID"], os.environ["YOOKASSA_SECRET_KEY"])
+    return Billing(engine, provider)
 
 
 def main() -> None:

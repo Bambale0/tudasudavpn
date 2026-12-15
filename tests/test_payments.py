@@ -57,7 +57,7 @@ def setup():
     schema = f"payment_test_{uuid4().hex}"
     isolated = engine.execution_options(schema_translate_map={None: schema})
     gateway = Gateway()
-    provider = YooKassa("test", "synthetic", transport=httpx.MockTransport(gateway))
+    provider = YooKassa("test", "test_synthetic", transport=httpx.MockTransport(gateway))
     try:
         with engine.begin() as db:
             db.execute(sa.schema.CreateSchema(schema))
@@ -147,3 +147,20 @@ def test_rub_amount(value, expected):
 def test_invalid_rub_amount(value):
     with pytest.raises(ValueError):
         parse_rub(value)
+
+
+def test_live_key_rejected_before_network():
+    with pytest.raises(ValueError, match="test credentials"):
+        YooKassa("test", "live_synthetic")
+
+
+def test_wrong_provider_order_rejected_on_reconciliation(setup):
+    billing, gateway, order_id, _ = setup
+    billing.reconcile(order_id)
+    gateway.order = str(uuid4())
+    gateway.status = "succeeded"
+    with pytest.raises(OrderConflict, match="order ID"):
+        billing.reconcile(order_id)
+    assert billing.order(order_id)["status"] == "pending"
+    with billing.engine.connect() as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 0
