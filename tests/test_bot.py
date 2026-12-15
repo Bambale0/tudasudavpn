@@ -100,6 +100,12 @@ def test_admin_checks_every_entry_point():
                 assert denied.show_alert
             denied, = await client.send(f"/node_edit {uuid4().hex} 1 10 | Test")
             assert denied.text == "Доступ запрещён."
+            denied, = await client.send("/broadcast all Test")
+            assert denied.text == "Доступ запрещён."
+            for action in ("vpn:admin:broadcasts", f"vpn:admin:bcgo:{uuid4().hex}",
+                           f"vpn:admin:bcstop:{uuid4().hex}"):
+                denied, = await client.send(action)
+                assert denied.show_alert
             denied, = await client.send("/user 123")
             assert denied.text == "Доступ запрещён."
             store.overview.assert_not_awaited()

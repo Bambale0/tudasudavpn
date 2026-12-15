@@ -63,3 +63,5 @@ See [YooKassa integration](docs/PAYMENTS.md) for the separate web payment backen
 See [test fulfillment](docs/FULFILLMENT.md) for the paid-order worker and node ACK gate.
 
 See [customer administration](docs/CUSTOMERS.md) for user search, orders and access revocation.
+
+See [broadcasts](docs/BROADCASTS.md) for opt-in campaigns and delivery controls.

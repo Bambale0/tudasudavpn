@@ -20,6 +20,7 @@ from qrcode.image.pure import PyPNGImage
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
+from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
 from tudasudavpn.config import Settings, can_admin
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
@@ -43,12 +44,14 @@ USER_MENU = keyboard(
     ("Моя подписка", "subscription"),
     ("Как подключиться", "instructions"),
     ("Поддержка", "support"),
+    ("Новости", "news"),
 )
 ADMIN_MENU = keyboard(
     ("Сводка", "admin:overview"),
     ("Управление тарифами", "admin:catalog:0"),
     ("👥 Пользователи", "admin:users:0"),
     ("VPN-серверы", "admin:nodes:0"),
+    ("Рассылки", "admin:broadcasts"),
     HOME,
 )
 
@@ -115,6 +118,63 @@ def build_router(
             await message.answer("Доступ запрещён.")
             return
         await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+
+    def broadcasts() -> Broadcasts:
+        return Broadcasts(store.engine)
+
+    async def show_broadcast(message: Message, actor: int, campaign_id: UUID):
+        row, counts = await broadcasts().card(actor, campaign_id)
+        state = {"draft": "Черновик", "queued": "В очереди / отправка",
+                 "canceled": "Отменена", "complete": "Обработка завершена"}
+        body = row["body"]
+        await message.answer(f"Предпросмотр:\n\n{body}", parse_mode=None)
+        buttons = []
+        if row["status"] == "draft":
+            buttons.append(("Подтвердить рассылку", f"admin:bcgo:{campaign_id.hex}"))
+        if row["status"] in {"draft", "queued"}:
+            buttons.append(("Отменить", f"admin:bcstop:{campaign_id.hex}"))
+        buttons.extend([("Обновить", f"admin:bc:{campaign_id.hex}"),
+                        ("Рассылки", "admin:broadcasts"), ADMIN_HOME])
+        await message.answer(
+            f"{state[row['status']]}\n{SEGMENTS[row['segment']]}\n"
+            f"Аудитория: {sum(counts.values())}\n"
+            f"Доставлено: {counts.get('sent', 0)}\n"
+            f"Ожидают: {counts.get('pending', 0)}\n"
+            f"Отправляются: {counts.get('sending', 0)}\n"
+            f"Ошибка: {counts.get('failed', 0)}\n"
+            f"Пропущено: {counts.get('skipped', 0)}\n"
+            f"Не подтверждено: {counts.get('unknown', 0)}",
+            reply_markup=keyboard(*buttons),
+        )
+
+    @router.message(Command("broadcast"))
+    async def draft_broadcast(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            _, segment, body = (message.text or "").split(maxsplit=2)
+            campaign_id = await broadcasts().draft(actor.id, message.message_id, segment, body)
+            await show_broadcast(message, actor.id, campaign_id)
+        except (ValueError, BroadcastConflict):
+            await message.answer("Команда: /broadcast all|active|inactive Текст (до 3400 символов).")
+
+    @router.message(Command("subscribe_updates", "stop_updates"))
+    async def news_consent(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        command = (message.text or "").split()[0].split("@", 1)[0]
+        enabled = command == "/subscribe_updates"
+        await broadcasts().consent(actor.id, enabled)
+        await message.answer(
+            "Вы подписаны на новости. Отписаться: /stop_updates" if enabled
+            else "Вы отписаны от новостей.",
+            reply_markup=keyboard(HOME),
+        )
 
     def node_admin() -> NodeAdmin:
         return NodeAdmin(store.engine, control_cipher)
@@ -431,7 +491,8 @@ def build_router(
             )
 
     @router.callback_query(F.data.regexp(
-        r"\Avpn:(?:home|subscription|instructions|support|config|qr|admin|admin:overview|"
+        r"\Avpn:(?:home|subscription|instructions|support|config|qr|news|news:on|news:off|"
+        r"admin|admin:overview|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
         r"(?:admin:)?catalog:[0-9]{1,9}|admin:new|admin:plan:[0-9]{1,19}|"
         r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01]|"
         r"admin:users:[0-9]{1,9}|admin:user:[0-9]{1,16}|"
@@ -457,6 +518,41 @@ def build_router(
             await show_home(message, user_id)
         elif action == "admin":
             await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+        elif action == "news":
+            await message.answer(
+                "Новости и предложения — только с вашего согласия.",
+                reply_markup=keyboard(("Подписаться", "news:on"),
+                                      ("Отписаться", "news:off"), HOME),
+            )
+        elif action in {"news:on", "news:off"}:
+            enabled = action == "news:on"
+            await broadcasts().consent(user_id, enabled)
+            await message.answer("Вы подписаны." if enabled else "Вы отписаны.",
+                                 reply_markup=keyboard(HOME))
+        elif action == "admin:broadcasts":
+            recent = await broadcasts().recent(user_id)
+            buttons = [(f"{item.segment} · {item.status}", f"admin:bc:{item.id.hex}")
+                       for item in recent]
+            buttons.append(ADMIN_HOME)
+            await message.answer(
+                "Рассылки\n/broadcast all Текст — все подписавшиеся на новости\n"
+                "/broadcast active Текст — активные подписчики VPN\n"
+                "/broadcast inactive Текст — без активной подписки VPN\n"
+                "Отправка только после подтверждения.",
+                reply_markup=keyboard(*buttons),
+            )
+        elif action.startswith(("admin:bc:", "admin:bcgo:", "admin:bcstop:")):
+            _, mode, raw_id = action.split(":")
+            campaign_id = UUID(hex=raw_id)
+            try:
+                if mode != "bc":
+                    await broadcasts().change(
+                        user_id, campaign_id, "confirm" if mode == "bcgo" else "cancel",
+                    )
+                await show_broadcast(message, user_id, campaign_id)
+            except BroadcastConflict:
+                await message.answer("Рассылка недоступна или срок подтверждения истёк.",
+                                     reply_markup=keyboard(("Рассылки", "admin:broadcasts")))
         elif action == "admin:overview":
             overview = await store.overview()
             await message.answer(
