@@ -11,6 +11,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    CopyTextButton,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -33,6 +34,7 @@ from tudasudavpn.node_admin import NodeAdmin, NodeConflict
 from tudasudavpn.notices import LABELS, NoticeConflict, Notices
 from tudasudavpn.payments import pending_fulfillment
 from tudasudavpn.reissues import ReissueConflict, Reissues
+from tudasudavpn.subscription_links import LinkConflict, SubscriptionLinks
 from tudasudavpn.support import Support, TicketConflict
 from tudasudavpn.trials import TrialConflict, Trials
 
@@ -108,6 +110,7 @@ def build_router(
     settings: Settings, store: BotStore, cipher: Fernet | None = None,
     control_cipher: Fernet | None = None,
     node_freshness: int = 120,
+    subscription_links: SubscriptionLinks | None = None,
 ) -> Router:
     router = Router()
     def customer_admin() -> CustomerAdmin:
@@ -706,6 +709,8 @@ def build_router(
         buttons = [HOME]
         if subscription.active and subscription.has_config and cipher is not None:
             buttons = [("Скачать конфигурацию", "config"), ("Показать QR", "qr"), HOME]
+            if subscription_links is not None:
+                buttons.insert(-1, ("Ссылка подписки", "sub_link"))
         if subscription.active and cipher is not None and control_cipher is not None:
             reissues = Reissues(store.engine, control_cipher, cipher)
             changing, revision = await reissues.status(user_id)
@@ -742,6 +747,7 @@ def build_router(
 
     @router.callback_query(F.data.regexp(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|news|news:on|news:off|"
+        r"sub_link|sub_link_(?:rotate|confirm):[0-9]{1,19}|"
         r"key_(?:reissue|confirm):[0-9]{1,19}|"
         r"admin|admin:overview|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
         r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired))?|"
@@ -1075,6 +1081,35 @@ def build_router(
                 )
         elif action == "subscription":
             await show_subscription(message, user_id)
+        elif action.startswith("sub_link_rotate:"):
+            revision = action.rsplit(":", 1)[1]
+            await message.answer(
+                "Заменить ссылку подписки? Старый адрес перестанет выдавать профиль.",
+                reply_markup=keyboard(("Подтвердить", f"sub_link_confirm:{revision}"),
+                                      ("К подписке", "subscription")),
+            )
+        elif action == "sub_link" or action.startswith("sub_link_confirm:"):
+            try:
+                if subscription_links is None:
+                    raise LinkConflict
+                revision = (positive_id(action.rsplit(":", 1)[1])
+                            if action.startswith("sub_link_confirm:") else None)
+                link = await subscription_links.get_or_issue(user_id, rotate_revision=revision)
+            except (LinkConflict, ValueError):
+                await message.answer("Ссылка подписки сейчас недоступна.",
+                                     reply_markup=keyboard(("К подписке", "subscription")))
+                return
+            actions = keyboard(("Заменить ссылку", f"sub_link_rotate:{link.revision}"),
+                               ("К подписке", "subscription"))
+            await message.answer(
+                "Личная ссылка подписки. Скопируйте её и добавьте в VPN-клиент.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="Скопировать ссылку",
+                                          copy_text=CopyTextButton(text=link.url))],
+                    *actions.inline_keyboard,
+                ]),
+                protect_content=True,
+            )
         elif action.startswith("key_reissue:"):
             revision = action.rsplit(":", 1)[1]
             await message.answer(
@@ -1128,8 +1163,14 @@ async def main() -> None:
         freshness = int(os.environ.get("VPN_NODE_FRESHNESS_SECONDS", "120"))
         if not 1 <= freshness <= 3600:
             raise ValueError("Invalid node freshness threshold")
+        link_origin = os.environ.get("VPN_SUBSCRIPTION_ORIGIN", "").strip()
+        subscription_links = (
+            SubscriptionLinks(engine, Fernet(os.environ["VPN_SUBSCRIPTION_LINK_KEY"]), link_origin)
+            if link_origin else None
+        )
         dispatcher.include_router(
-            build_router(settings, BotStore(engine), cipher, control_cipher, freshness),
+            build_router(settings, BotStore(engine), cipher, control_cipher, freshness,
+                         subscription_links),
         )
         async with Bot(token=settings.bot_token) as bot:
             await dispatcher.start_polling(
