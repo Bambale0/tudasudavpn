@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from tudasudavpn.bot_store import metadata, subscriptions, users
 from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import orders, outbox
+from tudasudavpn.trials import trials
 
 KINDS = ("payment", "ready", "reminder", "expired")
 LABELS = {
@@ -90,6 +91,15 @@ def notice_events(kind: str):
         )).where(
             subscriptions.c.revoked_at.is_(None), subscriptions.c.expires_at > now,
             subscriptions.c.expires_at == grants.c.target_expires_at,
+        ), sa.select(
+            ("trial:" + sa.cast(trials.c.user_id, sa.String)).label("event_key"), trials.c.user_id,
+            trials.c.plan_name, subscriptions.c.expires_at,
+            trials.c.processed_at.label("event_at"),
+        ).select_from(trials.join(
+            subscriptions, subscriptions.c.user_id == trials.c.user_id,
+        )).where(
+            subscriptions.c.revoked_at.is_(None), subscriptions.c.expires_at > now,
+            subscriptions.c.expires_at == trials.c.target_expires_at,
         ))
     expiry_key = sa.cast(
         sa.cast(sa.extract("epoch", subscriptions.c.expires_at) * 1_000_000, sa.BigInteger),

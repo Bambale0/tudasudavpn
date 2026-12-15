@@ -78,7 +78,7 @@ def test_admin_checks_every_entry_point():
             assert (await client.send("/admin"))[0].text == "Доступ запрещён."
             assert await client.send("/admin", user=ADMIN, chat_type="group", chat_id=-1) == []
             for action in ("vpn:admin", "vpn:admin:overview", "vpn:admin:catalog:0",
-                           "vpn:admin:notices", "vpn:admin:notices:reminder"):
+                           "vpn:admin:notices", "vpn:admin:notices:reminder", "vpn:admin:trial"):
                 for context in (
                     {},
                     {"user": ADMIN, "chat_type": "group", "chat_id": -1},
@@ -94,6 +94,8 @@ def test_admin_checks_every_entry_point():
             denied, = await client.send("/grant 123 1 1")
             assert denied.text == "Доступ запрещён."
             denied, = await client.send("/notice_edit payment 1 on 0 | Test")
+            assert denied.text == "Доступ запрещён."
+            denied, = await client.send("/trial_settings 1 on 1 7")
             assert denied.text == "Доступ запрещён."
             denied, = await client.send(f"vpn:admin:grantok:{uuid4().hex}")
             assert denied.show_alert
