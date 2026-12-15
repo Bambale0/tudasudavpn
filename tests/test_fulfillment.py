@@ -17,6 +17,7 @@ from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, metadata
 from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import Billing, Payment, orders, outbox
+from tudasudavpn.referrals import awards, referrals
 from tudasudavpn.reissues import ReissueConflict, Reissues
 from tudasudavpn.trials import TrialConflict, Trials, trial_rule, trials
 
@@ -434,3 +435,34 @@ def test_maintenance_redirects_new_assignment_and_preserves_renewal(stage):
     assert updated.secret == original.secret
     assert updated.expires_at == original.expires_at + 30 * 86400
     assert worker.process(renewal) == "complete"
+
+
+@pytest.mark.parametrize("refunded", [False, True])
+def test_referral_bonus_requires_payment_and_node_ack(stage, refunded):
+    order = stage.pay(456)
+    assert stage.worker.process(order) == "waiting_ack"
+    stage.ack()
+    assert stage.worker.process(order) == "complete"
+    grant_id = manual_request(stage, days=7)
+    with stage.engine.begin() as db:
+        db.execute(referrals.insert().values(
+            invitee_id=456, inviter_id=123, plan_id=stage.plan_id,
+            bonus_days=7, hold_days=0,
+        ))
+        db.execute(awards.insert().values(
+            invitee_id=456, order_id=order, grant_id=grant_id, actor_id=999,
+        ))
+    worker = Fulfillment(None, stage.control, stage.cipher, stage.worker.pool)
+    assert worker.process_manual(grant_id) == "payments_disabled"
+    assert stage.subscription() is None
+    if refunded:
+        stage.refund(order)
+        assert stage.worker.process_manual(grant_id) == "review"
+        assert stage.subscription() is None
+    else:
+        assert stage.worker.process_manual(grant_id) == "waiting_ack"
+        assert stage.subscription() is None
+        stage.ack()
+        assert stage.worker.process_manual(grant_id) == "complete"
+        assert stage.subscription() is not None
+        assert stage.worker.process_manual(grant_id) == "complete"
