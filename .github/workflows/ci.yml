@@ -35,6 +35,16 @@ jobs:
       - run: ruff check .
       - run: alembic upgrade head
       - run: alembic check
+      - name: Validate staging health query
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        shell: bash
+        run: |
+          bash -n ops/staging/health.sh
+          query=$(sed -n '/^SELECT count(/,/^SQL$/{ /^SQL$/!p; }' ops/staging/health.sh)
+          test -n "$query"
+          docker exec -i "$PG_CONTAINER" psql -X -U vpn_test -d vpn_test \
+            --set=ON_ERROR_STOP=1 <<<"$query"
       - name: Restore and upgrade synthetic legacy PostgreSQL archive
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}

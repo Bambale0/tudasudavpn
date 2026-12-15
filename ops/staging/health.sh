@@ -24,11 +24,11 @@ SELECT count(*), count(*) FILTER (
     AND last_ack_at > now() - interval '2 minutes'
     AND applied_revision = desired_revision
 )
-read -r registered healthy <<<"$counts"
 FROM vpn_nodes
 WHERE test_fulfillment AND token_digest IS NOT NULL;
 SQL
 )
+read -r registered healthy <<<"$counts"
 if (( registered < 1 || registered != healthy )); then
     printf 'Staging node synchronization: %s/%s healthy\n' "$healthy" "$registered" >&2
     exit 1
