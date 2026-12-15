@@ -162,7 +162,17 @@ def test_private_menu_with_postgres(database_url):
                 assert isinstance(home, SendMessage)
                 assert [row[0].callback_data for row in home.reply_markup.inline_keyboard] == [
                     "vpn:catalog:0", "vpn:subscription", "vpn:instructions", "vpn:support",
+                    "vpn:news",
                 ]
+                _, news = await client.send("vpn:news")
+                assert [row[0].callback_data for row in news.reply_markup.inline_keyboard] == [
+                    "vpn:news:on", "vpn:news:off", "vpn:home",
+                ]
+                for action, expected in (("vpn:news:on", True), ("vpn:news:off", False)):
+                    await client.send(action)
+                    async with isolated.connect() as connection:
+                        consent = sa.select(users.c.broadcast_opt_in).where(users.c.id == USER)
+                        assert await connection.scalar(consent) is expected
                 await client.send("/start", user=SECOND_USER)
                 _, first = await client.send("vpn:catalog:0")
                 assert "Тариф 0" in first.text and "Тариф 8" not in first.text
