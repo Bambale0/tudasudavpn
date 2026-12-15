@@ -13,6 +13,7 @@ from tudasudavpn.bot_store import plans, subscriptions, users
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, metadata
+from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import Billing, Payment, orders, outbox
 
 
@@ -169,3 +170,61 @@ def test_unpaid_order_never_creates_assignment(stage):
     assert stage.control.fetch(stage.reg.node_id, stage.reg.token) is None
     with stage.engine.connect() as db:
         assert db.scalar(sa.select(orders.c.status).where(orders.c.id == order)) == "creating"
+
+
+def manual_request(stage, *, user=123, confirmed=True, days=15):
+    grant_id = uuid4()
+    with stage.engine.begin() as db:
+        revision = db.scalar(sa.select(users.c.access_revision).where(users.c.id == user))
+        db.execute(grants.insert().values(
+            id=grant_id, request_key=grant_id.hex, actor_id=999, user_id=user,
+            access_revision=revision, plan_id=stage.plan_id, plan_revision=1,
+            plan_name="Example", duration_days=days,
+            confirmed_at=sa.func.now() if confirmed else None,
+        ))
+    return grant_id
+
+
+def test_manual_grant_and_extension_share_ack_without_payments(stage):
+    grant = manual_request(stage)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: stage.worker.process_manual(grant), range(2)))
+    assert results == ["waiting_ack", "waiting_ack"]
+    assert stage.subscription() is None
+    original = stage.ack().credentials[0]
+    assert stage.worker.process_manual(grant) == "complete"
+    assert stage.worker.process_manual(grant) == "complete"
+    extension = manual_request(stage, days=7)
+    assert stage.worker.process_manual(extension) == "waiting_ack"
+    renewed = stage.ack().credentials[0]
+    assert renewed.secret == original.secret
+    assert renewed.expires_at == original.expires_at + 7 * 86400
+    assert stage.worker.process_manual(extension) == "complete"
+    assert stage.subscription()["expires_at"].timestamp() == renewed.expires_at
+    stage.provider.get.assert_not_called()
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(sa.func.count()).select_from(orders)) == 0
+
+
+def test_paid_order_waits_for_prepared_manual_grant(stage):
+    grant = manual_request(stage)
+    assert stage.worker.process_manual(grant) == "waiting_ack"
+    order = stage.pay()
+    assert stage.worker.process(order) == "waiting_previous_order"
+    stage.ack()
+    assert stage.worker.process_manual(grant) == "complete"
+    assert stage.worker.process(order) == "waiting_ack"
+    stage.ack()
+    assert stage.worker.process(order) == "complete"
+
+
+def test_unconfirmed_and_blocked_manual_grants_never_provision(stage):
+    draft = manual_request(stage, confirmed=False)
+    assert stage.worker.process_manual(draft) == "waiting_confirmation"
+    confirmed = manual_request(stage)
+    with stage.engine.begin() as db:
+        db.execute(users.update().where(users.c.id == 123).values(
+            blocked=True, access_revision=2,
+        ))
+    assert stage.worker.process_manual(confirmed) == "review"
+    assert stage.control.fetch(stage.reg.node_id, stage.reg.token) is None

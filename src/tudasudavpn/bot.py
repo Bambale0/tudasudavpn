@@ -2,6 +2,7 @@ import asyncio
 import os
 from datetime import timezone
 from io import BytesIO
+from uuid import UUID
 
 import qrcode
 from aiogram import Bot, Dispatcher, F, Router
@@ -21,6 +22,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.config import Settings, can_admin
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
+from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.payments import pending_fulfillment
 
 PAGE_SIZE = 8
@@ -149,6 +151,7 @@ def build_router(
         if card.pending_revocation:
             lines.append("Отзыв ключа ожидает подтверждения VPN-сервера.")
         lines.append(f"Заказов в обработке/на проверке: {card.pending_fulfillment}")
+        lines.append(f"Ручных выдач в обработке/на проверке: {card.pending_manual}")
         lines.append("\nПоследние заказы:")
         for order in card.recent_orders:
             amount = order.amount_kopecks
@@ -169,8 +172,43 @@ def build_router(
             buttons.append((
                 "Отозвать ключ", f"admin:access:{user.id}:{user.access_revision}:revoke",
             ))
+        if not user.blocked and not card.revoked:
+            buttons.append(("Выдать / продлить", f"admin:grant:{user.id}"))
         buttons.extend([("Пользователи", "admin:users:0"), ADMIN_HOME])
         await message.answer("\n".join(lines), reply_markup=keyboard(*buttons))
+
+    @router.message(Command("grant"))
+    async def draft_grant(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            _, *args = (message.text or "").split()
+            if len(args) not in (3, 4):
+                raise ValueError
+            target, revision, plan_id = (positive_id(v) for v in args[:3])
+            if target in settings.admin_ids:
+                raise GrantConflict
+            days = positive_id(args[3]) if len(args) == 4 else None
+            request = await ManualGrants(store.engine).draft(
+                actor.id, message.message_id, target, revision, plan_id, days,
+            )
+        except (ValueError, GrantConflict):
+            await message.answer("Команда: /grant ID Версия ID_тарифа [Дней]. "
+                                 "Откройте актуальную карточку пользователя.")
+            return
+        await message.answer(
+            f"Тестовая ручная выдача: {request['plan_name']}\n"
+            f"Пользователь: {target}\nДобавить дней: {request['duration_days']}\n"
+            "Оплата не создаётся. Активация после подтверждения VPN-сервера.",
+            reply_markup=keyboard(
+                ("Подтвердить", f"admin:grantok:{request['id'].hex}"),
+                ("Отмена", f"admin:user:{target}"),
+            ),
+        )
 
     @router.message(Command("user"))
     async def find_user(message: Message) -> None:
@@ -278,7 +316,10 @@ def build_router(
     async def show_subscription(message: Message, user_id: int) -> None:
         subscription = await store.subscription(user_id)
         pending = await pending_fulfillment(store.engine, user_id)
+        manual_pending = await ManualGrants(store.engine).pending(user_id)
         notice = "\nОплата подтверждена. Подключение готовится." if pending else ""
+        if manual_pending:
+            notice += "\nРучная выдача подписки в обработке."
         if subscription is None:
             text = notice.strip() or "У вас пока нет подписки."
             await message.answer(text, reply_markup=keyboard(HOME))
@@ -320,7 +361,8 @@ def build_router(
         r"(?:admin:)?catalog:[0-9]{1,9}|admin:new|admin:plan:[0-9]{1,19}|"
         r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01]|"
         r"admin:users:[0-9]{1,9}|admin:user:[0-9]{1,16}|"
-        r"admin:(?:access|commit):[0-9]{1,16}:[0-9]{1,19}:(?:block|unblock|revoke))\Z",
+        r"admin:(?:access|commit):[0-9]{1,16}:[0-9]{1,19}:(?:block|unblock|revoke)|"
+        r"admin:grant:[0-9]{1,16}|admin:grantok:[0-9a-f]{32})\Z",
     ))
     async def navigate(callback: CallbackQuery) -> None:
         message = callback.message
@@ -349,6 +391,31 @@ def build_router(
             )
         elif action.startswith(("catalog:", "admin:catalog:")):
             await show_plans(message, int(action.rsplit(":", 1)[1]), admin=admin_action)
+        elif action.startswith("admin:grant:"):
+            target = int(action.rsplit(":", 1)[1])
+            card = await customer_admin().card(target)
+            if (card is None or card.customer.blocked or card.revoked
+                    or target in settings.admin_ids):
+                await message.answer("Ручная выдача недоступна.")
+            else:
+                await message.answer(
+                    "Выберите ID тарифа из списка тарифов.\n"
+                    f"/grant {target} {card.customer.access_revision} ID_тарифа [Дней]\n"
+                    "Если срок не указан, используется срок тарифа.",
+                    reply_markup=keyboard(("Тарифы", "admin:catalog:0"),
+                                          ("Карточка", f"admin:user:{target}")),
+                )
+        elif action.startswith("admin:grantok:"):
+            try:
+                request = await ManualGrants(store.engine).confirm(
+                    user_id, UUID(hex=action.rsplit(":", 1)[1]),
+                )
+                await message.answer(
+                    "Запрос сохранён. Подписка изменится после подтверждения сервера.",
+                    reply_markup=keyboard(("Карточка", f"admin:user:{request['user_id']}")),
+                )
+            except GrantConflict:
+                await message.answer("Запрос устарел или недоступен. Создайте новый.")
         elif action.startswith("admin:users:"):
             await show_customers(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith("admin:user:"):
