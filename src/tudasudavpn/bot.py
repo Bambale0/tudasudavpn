@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 from qrcode.image.pure import PyPNGImage
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from tudasudavpn.bot_store import BotStore
+from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.config import Settings, can_admin
 
 PAGE_SIZE = 8
@@ -41,13 +41,27 @@ USER_MENU = keyboard(
 )
 ADMIN_MENU = keyboard(
     ("Сводка", "admin:overview"),
-    ("Все тарифы", "admin:catalog:0"),
+    ("Управление тарифами", "admin:catalog:0"),
     HOME,
 )
 
 
 def is_private(message: Message, user_id: int) -> bool:
     return message.chat.type == "private" and message.chat.id == user_id
+
+
+def positive_id(raw: str) -> int:
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 19:
+        raise ValueError
+    value = int(raw)
+    if not 1 <= value <= 2**63 - 1:
+        raise ValueError
+    return value
+
+
+def parse_terms(raw: str) -> PlanTerms:
+    name, days, stars = (part.strip() for part in raw.split("|"))
+    return PlanTerms(name, positive_id(days), positive_id(stars))
 
 
 def qr_png(config: bytes) -> bytes:
@@ -93,12 +107,67 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
         body = "\n".join(lines) or empty
         prefix = "admin:catalog" if admin else "catalog"
         buttons = []
+        if admin:
+            buttons.append(("➕ Создать тариф", "admin:new"))
+            buttons.extend(
+                (f"#{plan.id} · {plan.name[:40]}", f"admin:plan:{plan.id}")
+                for plan in plans[:PAGE_SIZE]
+            )
         if page:
             buttons.append(("Предыдущая страница", f"{prefix}:{page - 1}"))
         if len(plans) > PAGE_SIZE:
             buttons.append(("Следующая страница", f"{prefix}:{page + 1}"))
         buttons.append(ADMIN_HOME if admin else HOME)
         await message.answer(f"{title}\n\n{body}", reply_markup=keyboard(*buttons))
+
+    async def show_plan(message: Message, plan: Plan) -> None:
+        visible = "Опубликован" if plan.published else "Скрыт"
+        target = 0 if plan.published else 1
+        await message.answer(
+            f"Тариф #{plan.id}\n{plan.name}\n{plan.duration_days} дн. · {plan.price_stars} ⭐\n"
+            f"Статус: {visible}\n\n"
+            "Для изменения отправьте команду:\n"
+            f"/plan_edit {plan.id} {plan.revision} | Название | Дней | Звёзд",
+            reply_markup=keyboard(
+                ("Скрыть" if plan.published else "Опубликовать",
+                 f"admin:vis:{plan.id}:{plan.revision}:{target}"),
+                ("Все тарифы", "admin:catalog:0"),
+                ADMIN_HOME,
+            ),
+        )
+
+    @router.message(Command("plan_create", "plan_edit"))
+    async def change_plan(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            command, arguments = (message.text or "").split(maxsplit=1)
+            if command.split("@", 1)[0] == "/plan_create":
+                result = await store.create_plan(
+                    actor.id, message.message_id, parse_terms(arguments),
+                )
+            else:
+                identity, raw_terms = arguments.split("|", 1)
+                plan_id, revision = (positive_id(part) for part in identity.split())
+                result = await store.edit_plan(actor.id, plan_id, revision, parse_terms(raw_terms))
+        except ValueError:
+            await message.answer(
+                "Проверьте название, срок (дни) и цену (целое число ⭐). "
+                "Откройте карточку тарифа для примера команды.",
+                reply_markup=keyboard(("Все тарифы", "admin:catalog:0")),
+            )
+            return
+        except PlanConflict:
+            await message.answer(
+                "Тариф изменился. Откройте актуальную карточку.",
+                reply_markup=keyboard(("Все тарифы", "admin:catalog:0")),
+            )
+            return
+        await show_plan(message, result)
 
     async def show_subscription(message: Message, user_id: int) -> None:
         subscription = await store.subscription(user_id)
@@ -139,7 +208,8 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
 
     @router.callback_query(F.data.regexp(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|admin|admin:overview|"
-        r"(?:admin:)?catalog:[0-9]{1,9})\Z",
+        r"(?:admin:)?catalog:[0-9]{1,9}|admin:new|admin:plan:[0-9]{1,19}|"
+        r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01])\Z",
     ))
     async def navigate(callback: CallbackQuery) -> None:
         message = callback.message
@@ -168,6 +238,45 @@ def build_router(settings: Settings, store: BotStore, cipher: Fernet | None = No
             )
         elif action.startswith(("catalog:", "admin:catalog:")):
             await show_plans(message, int(action.rsplit(":", 1)[1]), admin=admin_action)
+        elif action == "admin:new":
+            await message.answer(
+                "Новый тариф будет скрыт до публикации.\n"
+                "Отправьте: /plan_create Название | Дней | Звёзд",
+                reply_markup=keyboard(("Все тарифы", "admin:catalog:0")),
+            )
+        elif action.startswith(("admin:plan:", "admin:vis:", "admin:apply:")):
+            try:
+                parts = action.split(":")
+                plan_id = positive_id(parts[2])
+                plan = await store.plan(plan_id)
+                if plan is None:
+                    raise PlanConflict
+                if parts[1] == "plan":
+                    await show_plan(message, plan)
+                else:
+                    revision = positive_id(parts[3])
+                    published = parts[4] == "1"
+                    if plan.revision != revision:
+                        raise PlanConflict
+                    if parts[1] == "vis":
+                        verb = "Опубликовать" if published else "Скрыть"
+                        await message.answer(
+                            f"{verb} тариф #{plan.id} «{plan.name}»?",
+                            reply_markup=keyboard(
+                                ("Подтвердить", f"admin:apply:{plan_id}:{revision}:{parts[4]}"),
+                                ("Отмена", f"admin:plan:{plan_id}"),
+                            ),
+                        )
+                    else:
+                        updated = await store.set_plan_visibility(
+                            user_id, plan_id, revision, published,
+                        )
+                        await show_plan(message, updated)
+            except (ValueError, PlanConflict):
+                await message.answer(
+                    "Тариф изменился или не найден. Откройте актуальную карточку.",
+                    reply_markup=keyboard(("Все тарифы", "admin:catalog:0")),
+                )
         elif action == "subscription":
             await show_subscription(message, user_id)
         elif action in {"config", "qr"}:

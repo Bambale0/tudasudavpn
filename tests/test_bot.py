@@ -13,7 +13,17 @@ from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tudasudavpn.bot import build_router
-from tudasudavpn.bot_store import BotStore, metadata, plans, settings, subscriptions, users
+from tudasudavpn.bot_store import (
+    BotStore,
+    PlanConflict,
+    PlanTerms,
+    metadata,
+    plan_events,
+    plans,
+    settings,
+    subscriptions,
+    users,
+)
 from tudasudavpn.config import Settings
 
 USER = 123456789012
@@ -77,6 +87,16 @@ def test_admin_checks_every_entry_point():
                     assert response.show_alert
             store.overview.assert_not_awaited()
             store.list_plans.assert_not_awaited()
+            for action in ("vpn:admin:new", "vpn:admin:plan:1", "vpn:admin:apply:1:1:1"):
+                response, = await client.send(action)
+                assert response.show_alert
+            for command in ("/plan_create A | 30 | 10", "/plan_edit 1 1 | A | 30 | 10"):
+                response, = await client.send(command)
+                assert response.text == "Доступ запрещён."
+            store.create_plan.assert_not_awaited()
+            store.edit_plan.assert_not_awaited()
+            store.plan.assert_not_awaited()
+            store.set_plan_visibility.assert_not_awaited()
 
     asyncio.run(scenario())
 
@@ -186,3 +206,70 @@ def test_private_menu_with_postgres(database_url):
                 await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_admin_plan_lifecycle(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"plan_test_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as connection:
+                await connection.run_sync(metadata.create_all)
+            store = BotStore(isolated)
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store)
+                command = "/plan_create Старт | 30 | 100"
+                for _ in range(2):
+                    created, = await client.send(command, user=ADMIN)
+                    assert "Скрыт" in created.text
+                plan, = await store.list_plans(0, 10, include_hidden=True)
+                assert not await store.list_plans(0, 10, include_hidden=False)
+                _, confirmation = await client.send(
+                    f"vpn:admin:vis:{plan.id}:1:1", user=ADMIN,
+                )
+                assert "Подтвердить" in confirmation.reply_markup.inline_keyboard[0][0].text
+                assert not await store.list_plans(0, 10, include_hidden=False)
+                _, published = await client.send(
+                    f"vpn:admin:apply:{plan.id}:1:1", user=ADMIN,
+                )
+                assert "Опубликован" in published.text
+                assert len(await store.list_plans(0, 10, include_hidden=False)) == 1
+                _, stale = await client.send(f"vpn:admin:apply:{plan.id}:1:1", user=ADMIN)
+                assert "Тариф изменился" in stale.text
+                edited, = await client.send(
+                    f"/plan_edit {plan.id} 2 | Стандарт | 60 | 180", user=ADMIN,
+                )
+                assert "60 дн. · 180 ⭐" in edited.text
+                _, hidden = await client.send(
+                    f"vpn:admin:apply:{plan.id}:3:0", user=ADMIN,
+                )
+                assert "Скрыт" in hidden.text
+                assert not await store.list_plans(0, 10, include_hidden=False)
+                with pytest.raises(PlanConflict):
+                    await store.edit_plan(ADMIN, plan.id, 2, PlanTerms("Stale", 1, 1))
+            async with isolated.connect() as connection:
+                actions = (await connection.execute(
+                    sa.select(plan_events.c.action).order_by(plan_events.c.id)
+                )).scalars().all()
+                assert actions == ["create", "publish", "edit", "hide"]
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(sa.schema.DropSchema(schema, cascade=True,
+                                                                 if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("name,days,price", [
+    ("", 1, 1), ("x\ny", 1, 1), ("x|y", 1, 1), ("X", 0, 1),
+    ("X", 1, -1), ("X", 1, 2147483648),
+])
+def test_invalid_plan_terms(name, days, price):
+    with pytest.raises(ValueError):
+        PlanTerms(name, days, price)
