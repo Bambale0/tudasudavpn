@@ -19,7 +19,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.execute(
-        "DELETE FROM admin_input_drafts WHERE kind IN ('promo_new','promo_state','ref_rule','notice')"
+        "DELETE FROM admin_input_drafts "
+        "WHERE kind IN ('promo_new','promo_state','ref_rule','notice')"
     )
     op.drop_constraint("ck_admin_draft_kind", "admin_input_drafts", type_="check")
     op.create_check_constraint("ck_admin_draft_kind", "admin_input_drafts", OLD)
