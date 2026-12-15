@@ -34,7 +34,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    if op.get_bind().execute(sa.text("SELECT EXISTS (SELECT 1 FROM node_settings_events)")).scalar():
+    if op.get_bind().execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM node_settings_events)"
+    )).scalar():
         raise RuntimeError("Cannot discard node configuration audit")
     op.drop_table("node_settings_events")
     op.drop_constraint("ck_node_admin_revision", "vpn_nodes", type_="check")

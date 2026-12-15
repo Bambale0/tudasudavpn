@@ -70,7 +70,8 @@ class Fulfillment:
         self.control = control
         self.cipher = cipher
         configured = (node,) if isinstance(node, TestNode) else node
-        if not 1 <= len(configured) <= 32 or len({n.node_id for n in configured}) != len(configured):
+        if (not 1 <= len(configured) <= 32
+                or len({n.node_id for n in configured}) != len(configured)):
             raise ValueError("Invalid test node pool")
         self.pool = tuple(sorted(configured, key=lambda n: n.node_id))
 

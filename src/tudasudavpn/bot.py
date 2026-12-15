@@ -90,6 +90,7 @@ def qr_png(config: bytes) -> bytes:
 def build_router(
     settings: Settings, store: BotStore, cipher: Fernet | None = None,
     control_cipher: Fernet | None = None,
+    node_freshness: int = 120,
 ) -> Router:
     router = Router()
     def customer_admin() -> CustomerAdmin:
@@ -129,7 +130,7 @@ def build_router(
         buttons = []
         for item in rows[:PAGE_SIZE]:
             label = item.label or item.id.hex[:8]
-            buttons.append((f"{label} · {health_labels[item.health()]}",
+            buttons.append((f"{label} · {health_labels[item.health(node_freshness)]}",
                             f"admin:node:{item.id.hex}"))
         if page:
             buttons.append(("Назад", f"admin:nodes:{page - 1}"))
@@ -151,7 +152,7 @@ def build_router(
         mode = "Обслуживание" if card.maintenance else "Приём новых ключей"
         await message.answer(
             f"{card.label or 'VPN-сервер'}\nID: {card.id}\n"
-            f"Связь: {health_labels[card.health()]}\n"
+            f"Связь: {health_labels[card.health(node_freshness)]}\n"
             f"Контур: {'тестовый' if card.test else 'не тестовый'}\n"
             f"Режим: {mode}\nНазначений: {card.assigned}\n"
             f"Неистёкших ключей в конфигурации: {active}\nВместимость: {capacity}\n"
@@ -637,7 +638,12 @@ async def main() -> None:
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
         control_cipher = Fernet(control_key) if control_key else None
-        dispatcher.include_router(build_router(settings, BotStore(engine), cipher, control_cipher))
+        freshness = int(os.environ.get("VPN_NODE_FRESHNESS_SECONDS", "120"))
+        if not 1 <= freshness <= 3600:
+            raise ValueError("Invalid node freshness threshold")
+        dispatcher.include_router(
+            build_router(settings, BotStore(engine), cipher, control_cipher, freshness),
+        )
         async with Bot(token=settings.bot_token) as bot:
             await dispatcher.start_polling(
                 bot,
