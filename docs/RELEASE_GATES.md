@@ -20,7 +20,8 @@ prove the deployed Telegram bot, Xray REALITY or physical device flows.
   subscriptions and completed jobs. The CI log measures preparation and
   finalization time on the runner; this is neither VPN bandwidth nor a
   production SLA.
-- Pinned Xray artifact integrity and loopback connectivity test.
+- Pinned Xray artifact integrity, real TLS and REALITY loopback lifecycle tests,
+  including key replacement. External client and host checks remain mandatory.
 - Regression tests for tenant/administrator isolation, webhook verification,
   duplicate jobs, stale callbacks, revoke fences and safe manual regrant.
 

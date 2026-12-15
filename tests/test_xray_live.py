@@ -1,12 +1,14 @@
 """Unprivileged loopback integration using a real, independently verified Xray binary."""
 
+import base64
 import json
 import os
+import secrets
 import socket
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -14,6 +16,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from tudasudavpn.node_state import NodeState
 from tudasudavpn.vpn import Credential
@@ -105,13 +108,13 @@ def run_xray(binary, config, path, ports):
                 process.wait(timeout=5)
 
 
-def tls_material(directory):
+def tls_material(directory, hostname="localhost"):
     certificate = directory / "cert.pem"
     key = directory / "key.pem"
     subprocess.run(
         [
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-            "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+            "-subj", f"/CN={hostname}", "-addext", f"subjectAltName=DNS:{hostname}",
             "-addext", "basicConstraints=critical,CA:TRUE",
             "-keyout", str(key), "-out", str(certificate),
         ],
@@ -181,6 +184,59 @@ def client_config(vpn_port, proxy_port, credential, certificate):
     }
 
 
+def reality_pair():
+    private = X25519PrivateKey.generate()
+
+    def encode(raw):
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    return encode(private.private_bytes_raw()), encode(private.public_key().public_bytes_raw())
+
+
+@contextmanager
+def run_tls_target(port, certificate, key):
+    # A local TLS 1.3 target with a non-empty EncryptedExtensions (ALPN).
+    # No public website, DNS or external network is involved.
+    with subprocess.Popen(
+        [
+            "openssl", "s_server", "-accept", f"127.0.0.1:{port}",
+            "-cert", str(certificate), "-key", str(key), "-tls1_3",
+            "-alpn", "h2,http/1.1", "-www", "-quiet",
+        ],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ) as process:
+        try:
+            wait_port(process, port)
+            yield
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def reality_settings(server, clients, target_port, hostname):
+    private, public = reality_pair()
+    short_id = secrets.token_hex(8)
+    server["inbounds"][0]["streamSettings"] = {
+        "network": "tcp", "security": "reality",
+        "realitySettings": {
+            "target": f"127.0.0.1:{target_port}", "serverNames": [hostname],
+            "privateKey": private, "shortIds": [short_id],
+        },
+    }
+    for client in clients:
+        client["outbounds"][0]["streamSettings"] = {
+            "network": "tcp", "security": "reality",
+            "realitySettings": {
+                "serverName": hostname, "fingerprint": "chrome",
+                "password": public, "shortId": short_id,
+            },
+        }
+
+
 def request(proxy_port, origin_port):
     # A new client and connection for every probe; existing sessions are a separate test.
     with httpx.Client(
@@ -205,18 +261,30 @@ def assert_denied(proxy_port, origin_port, hits):
     assert len(hits) == previous
 
 
-def test_real_xray_provision_restart_revoke_and_expire(binary, origin, tmp_path):
-    api_port, vpn_port, proxy_port = reserve_ports(3)
+@pytest.mark.parametrize("transport", ["tls", "reality"])
+def test_real_xray_provision_restart_reissue_revoke_and_expire(binary, origin, tmp_path, transport):
+    api_port, vpn_port, proxy_port, new_proxy_port, target_port = reserve_ports(5)
     origin_port, hits = origin
-    cert, key = tls_material(tmp_path)
+    hostname = "localhost" if transport == "tls" else "vpn.test"
+    cert, key = tls_material(tmp_path, hostname)
     credential = Credential(uuid4(), uuid4(), int(time.time()) + 600)
+    replacement = Credential(uuid4(), uuid4(), credential.expires_at)
     state_path = tmp_path / "state.db"
     state = NodeState(state_path)
     backend = XrayBackend(binary, api_port, "managed")
     server = server_config(api_port, vpn_port, cert, key, origin_port)
     client = client_config(vpn_port, proxy_port, credential, cert)
+    new_client = client_config(vpn_port, new_proxy_port, replacement, cert)
+    target = nullcontext()
+    if transport == "reality":
+        reality_settings(server, (client, new_client), target_port, hostname)
+        target = run_tls_target(target_port, cert, key)
     server_path = tmp_path / "server.json"
-    with run_xray(binary, client, tmp_path / "client.json", [proxy_port]):
+    with (
+        target,
+        run_xray(binary, client, tmp_path / "client.json", [proxy_port]),
+        run_xray(binary, new_client, tmp_path / "replacement.json", [new_proxy_port]),
+    ):
         with run_xray(binary, server, server_path, [api_port, vpn_port]):
             assert backend.list_users() == {}
             assert_denied(proxy_port, origin_port, hits)
@@ -232,15 +300,22 @@ def test_real_xray_provision_restart_revoke_and_expire(binary, origin, tmp_path)
             state = NodeState(state_path)
             assert state.apply(backend) == 1
             assert_allowed(proxy_port, origin_port)
-            assert state.save(2, ())
+            assert_denied(new_proxy_port, origin_port, hits)
+            assert state.save(2, (replacement,))
             assert state.apply(backend) == 2
-            assert backend.list_users() == {}
+            assert backend.list_users() == {replacement.email: replacement.secret}
             assert_denied(proxy_port, origin_port, hits)
+            assert_allowed(new_proxy_port, origin_port)
 
-            assert state.save(3, (credential,))
+            assert state.save(3, ())
             assert state.apply(backend) == 3
-            assert_allowed(proxy_port, origin_port)
-            with patch("tudasudavpn.node_state.time.time", return_value=credential.expires_at):
-                assert state.apply(backend) == 3
             assert backend.list_users() == {}
-            assert_denied(proxy_port, origin_port, hits)
+            assert_denied(new_proxy_port, origin_port, hits)
+
+            assert state.save(4, (replacement,))
+            assert state.apply(backend) == 4
+            assert_allowed(new_proxy_port, origin_port)
+            with patch("tudasudavpn.node_state.time.time", return_value=replacement.expires_at):
+                assert state.apply(backend) == 4
+            assert backend.list_users() == {}
+            assert_denied(new_proxy_port, origin_port, hits)
