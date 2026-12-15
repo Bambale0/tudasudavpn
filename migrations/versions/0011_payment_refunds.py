@@ -27,7 +27,7 @@ def upgrade() -> None:
     op.add_column("payment_fulfillment", sa.Column("refund_node_revision", sa.BigInteger()))
     op.create_table(
         "payment_refund_observations",
-        sa.Column("order_id", sa.ForeignKey("payment_orders.id"), primary_key=True),
+        sa.Column("order_id", sa.Uuid(), sa.ForeignKey("payment_orders.id"), primary_key=True),
         sa.Column("total_kopecks", sa.BigInteger(), primary_key=True, autoincrement=False),
         sa.Column("observed_at", sa.DateTime(timezone=True), nullable=False,
                   server_default=sa.func.now()),
