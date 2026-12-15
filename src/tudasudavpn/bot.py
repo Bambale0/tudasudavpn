@@ -25,6 +25,7 @@ from tudasudavpn.config import Settings, can_admin
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict
+from tudasudavpn.notices import LABELS, NoticeConflict, Notices
 from tudasudavpn.payments import pending_fulfillment
 
 PAGE_SIZE = 8
@@ -52,6 +53,7 @@ ADMIN_MENU = keyboard(
     ("👥 Пользователи", "admin:users:0"),
     ("VPN-серверы", "admin:nodes:0"),
     ("Рассылки", "admin:broadcasts"),
+    ("Уведомления", "admin:notices"),
     HOME,
 )
 
@@ -121,6 +123,33 @@ def build_router(
 
     def broadcasts() -> Broadcasts:
         return Broadcasts(store.engine)
+
+    @router.message(Command("notice_edit"))
+    async def edit_notice(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        try:
+            prefix, body = (message.text or "").split("|", 1)
+            _, kind, revision, state, hours = prefix.split()
+            if state not in {"on", "off"} or not hours.isascii() or not hours.isdecimal():
+                raise ValueError
+            await Notices(store.engine).edit(
+                actor.id, kind, positive_id(revision), state == "on", int(hours), body,
+            )
+        except NoticeConflict:
+            await message.answer("Настройки изменились. Откройте уведомление заново.")
+        except ValueError:
+            await message.answer(
+                "Формат: /notice_edit ТИП ВЕРСИЯ on|off ЧАСЫ | Текст уведомления",
+            )
+        else:
+            await message.answer("Настройки сохранены.", reply_markup=keyboard(
+                ("Уведомления", "admin:notices"), ADMIN_HOME,
+            ))
 
     async def show_broadcast(message: Message, actor: int, campaign_id: UUID):
         row, counts = await broadcasts().card(actor, campaign_id)
@@ -504,6 +533,7 @@ def build_router(
     @router.callback_query(F.data.regexp(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|news|news:on|news:off|"
         r"admin|admin:overview|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
+        r"admin:notices(?::(?:payment|ready|reminder|expired))?|"
         r"(?:admin:)?catalog:[0-9]{1,9}|admin:new|admin:plan:[0-9]{1,19}|"
         r"admin:(?:vis|apply):[0-9]{1,19}:[0-9]{1,19}:[01]|"
         r"admin:users:[0-9]{1,9}|admin:user:[0-9]{1,16}|"
@@ -540,6 +570,28 @@ def build_router(
             await broadcasts().consent(user_id, enabled)
             await message.answer("Вы подписаны." if enabled else "Вы отписаны.",
                                  reply_markup=keyboard(HOME))
+        elif action == "admin:notices":
+            choices = [(LABELS[row["kind"]], f'admin:notices:{row["kind"]}')
+                       for row in await Notices(store.engine).list_rules()]
+            await message.answer("Служебные уведомления", reply_markup=keyboard(
+                *choices, ADMIN_HOME,
+            ))
+        elif action.startswith("admin:notices:"):
+            kind = action.rsplit(":", 1)[1]
+            row = next((item for item in await Notices(store.engine).list_rules()
+                        if item["kind"] == kind), None)
+            if row is None:
+                await message.answer("Настройка недоступна.")
+                return
+            state = "on" if row["enabled"] else "off"
+            template = "{plan}" if kind == "payment" else "{plan}, {expiry}"
+            await message.answer(
+                f'{LABELS[kind]}\n\n{row["body"]}\n\n'
+                f'Переменные: {template}\n'
+                f'/notice_edit {kind} {row["revision"]} {state} {row["offset_hours"]} | Текст',
+                reply_markup=keyboard(("Уведомления", "admin:notices"), ADMIN_HOME),
+                parse_mode=None,
+            )
         elif action == "admin:broadcasts":
             recent = await broadcasts().recent(user_id)
             buttons = [(f"{item.segment} · {item.status}", f"admin:bc:{item.id.hex}")
