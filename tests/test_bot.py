@@ -27,6 +27,7 @@ from tudasudavpn.bot_store import (
 )
 from tudasudavpn.broadcasts import campaigns
 from tudasudavpn.config import Settings
+from tudasudavpn.content import Content, content_items
 from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.control_store import nodes, settings_events
 from tudasudavpn.fulfillment import metadata as assignment_metadata
@@ -34,6 +35,8 @@ from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
 from tudasudavpn.notices import rules
 from tudasudavpn.promotions import promotions
 from tudasudavpn.referrals import referral_rule
+from tudasudavpn.support import Support, messages, tickets
+from tudasudavpn.trials import trial_rule
 
 USER = 123456789012
 ADMIN = USER + 1
@@ -74,6 +77,12 @@ class Telegram:
         }
         if photo is not None:
             payload = {"message": {**message, "from": actor, "caption": value, "photo": [photo]}}
+            if reply_to is not None:
+                payload["message"]["reply_to_message"] = {
+                    **message, "message_id": reply_to,
+                    "from": {"id": self.bot.id, "is_bot": True, "first_name": "Prompt"},
+                    "text": "Test prompt",
+                }
         elif reply_to is not None:
             reply = {**message, "message_id": reply_to, "from": {
                 "id": self.bot.id if reply_sender is None else reply_sender,
@@ -178,7 +187,9 @@ def test_admin_checks_every_entry_point():
                            "vpn:admin:bnew:all", f"vpn:admin:dsave:{uuid4().hex}",
                            "vpn:admin:promo_new", "vpn:admin:ps:TEST:1:0",
                            "vpn:admin:rf:0:1", "vpn:admin:nt:reminder:1",
-                           "vpn:admin:ns:reminder:1:1"):
+                           "vpn:admin:ns:reminder:1:1", "vpn:admin:tr:1:1",
+                           "vpn:admin:ce:welcome:0", "vpn:admin:cr:photo:0",
+                           "vpn:admin:ta:1:1"):
                 response, = await client.send(action)
                 assert response.show_alert
             for command in ("/plan_create A | 30 | 10", "/plan_edit 1 1 | A | 30 | 10"):
@@ -815,6 +826,120 @@ def test_guided_marketing_settings(database_url):
                     assert rule["enabled"] and rule["offset_hours"] == 48
                     assert rule["revision"] == 3 and rule["body"] == "Продлите до {expiry}"
                     assert await db.scalar(sa.select(sa.func.count()).select_from(drafts)) == 0
+        finally:
+            try:
+                async with engine.begin() as db:
+                    await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_guided_trial_content_and_support(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"guided_service_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        store = BotStore(isolated)
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(control_metadata.create_all)
+                await db.run_sync(metadata.create_all)
+                await db.run_sync(assignment_metadata.create_all)
+                await db.execute(trial_rule.insert().values(id=1))
+            plan = await store.create_plan(ADMIN, 71, PlanTerms("Тест", 30, 100))
+            await store.set_plan_visibility(ADMIN, plan.id, plan.revision, True)
+            await store.register(USER)
+            service = Support(isolated)
+            ticket_id = await service.open(USER, 72, "Настройка", "Нужна помощь")
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store)
+
+                async def reply(value, msg, **kwargs):
+                    return await client.send(
+                        value, user=ADMIN, message_id=msg, reply_to=client.prompt_id, **kwargs,
+                    )
+
+                def save_action(preview):
+                    return preview.reply_markup.inline_keyboard[0][0].callback_data
+
+                _, menu = await client.send("vpn:admin:trial", user=ADMIN)
+                _, plan_menu = await client.send(save_action(menu), user=ADMIN)
+                await client.send(save_action(plan_menu), user=ADMIN)
+                invalid, = await reply("0", 81)
+                assert "Неверное" in invalid.text
+                preview, = await reply("7", 82)
+                assert "7 дн." in preview.text
+                save = save_action(preview)
+                await client.send(save, user=ADMIN)
+                await client.send(save, user=ADMIN)
+                async with isolated.connect() as db:
+                    row = (await db.execute(sa.select(trial_rule))).mappings().one()
+                    assert row["enabled"] and row["duration_days"] == 7
+                    assert row["plan_id"] == plan.id and row["revision"] == 2
+                _, preview = await client.send("vpn:admin:tr:2:0", user=ADMIN)
+                await client.send(save_action(preview), user=ADMIN)
+                async with isolated.connect() as db:
+                    row = (await db.execute(sa.select(trial_rule))).mappings().one()
+                    assert not row["enabled"] and row["duration_days"] == 7
+
+                _, card = await client.send("vpn:admin:content:welcome", user=ADMIN)
+                await client.send(save_action(card), user=ADMIN)
+                preview, = await reply("Новое приветствие", 83)
+                save = save_action(preview)
+                await client.send(save, user=ADMIN)
+                await client.send(save, user=ADMIN)
+                content = Content(isolated)
+                assert (await content.read("welcome"))["welcome"]["value"] == "Новое приветствие"
+
+                await client.send("vpn:admin:ce:welcome:1", user=ADMIN)
+                preview, = await reply("Устаревший текст", 84)
+                await content.set(ADMIN, "welcome", 1, "Свежий текст")
+                _, stale = await client.send(save_action(preview), user=ADMIN)
+                assert "устарел" in stale.text
+                _, preview = await client.send("vpn:admin:cr:welcome:2", user=ADMIN)
+                await client.send(save_action(preview), user=ADMIN)
+                assert (await content.read("welcome"))["welcome"]["value"] is None
+
+                await client.send("vpn:admin:ce:photo:0", user=ADMIN)
+                photo, preview = await reply("", 85, photo={
+                    "file_id": "test-photo-id", "file_unique_id": "test-unique",
+                    "width": 100, "height": 100,
+                })
+                assert isinstance(photo, SendPhoto)
+                assert photo.photo == "test-photo-id"
+                assert "test-photo-id" not in preview.text
+                await client.send(save_action(preview), user=ADMIN)
+                assert (await content.read("photo"))["photo"]["value"] == "test-photo-id"
+
+                _, card = await client.send(f"vpn:admin:ticket:{ticket_id}:0", user=ADMIN)
+                answer = next(
+                    r[0].callback_data for r in card.reply_markup.inline_keyboard
+                    if r[0].text == "Ответить"
+                )
+                await client.send(answer, user=ADMIN)
+                invalid, = await reply("vless://synthetic", 86)
+                assert "Неверное" in invalid.text
+                preview, = await reply("Откройте настройки клиента", 87)
+                assert "Ответ в обращение" in preview.text
+                save = save_action(preview)
+                await client.send(save, user=ADMIN)
+                await client.send(save, user=ADMIN)
+                ticket, entries = await service.card(ticket_id, USER, 0, 10)
+                assert ticket["revision"] == 2
+                assert len(entries) == 2 and entries[0]["body"] == "Откройте настройки клиента"
+                await client.send(f"vpn:admin:ta:{ticket_id:x}:2", user=ADMIN)
+                preview, = await reply("Поздний ответ", 88)
+                await service.close(USER, ticket_id, 2, admin=False)
+                _, stale = await client.send(save_action(preview), user=ADMIN)
+                assert "устарел" in stale.text
+                async with isolated.connect() as db:
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(messages)) == 2
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(tickets)) == 1
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(content_items)) == 2
         finally:
             try:
                 async with engine.begin() as db:

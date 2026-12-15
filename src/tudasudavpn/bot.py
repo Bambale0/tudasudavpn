@@ -769,7 +769,9 @@ def build_router(
             if value is not None and key == "photo":
                 await message.answer_photo(value, caption="Предпросмотр фото", protect_content=True)
                 value = "Новое фото"
-            summary = f"{CONTENT_LABELS[key]}\n{value if value is not None else 'Сбросить значение'}"
+            summary = (
+                f"{CONTENT_LABELS[key]}\n{value if value is not None else 'Сбросить значение'}"
+            )
         elif row["kind"] == "ticket_reply":
             summary = f"Ответ в обращение #{data['ticket_id']}\n\n{data['ticket_body']}"
         elif row["kind"] == "promo_new":
@@ -1861,7 +1863,8 @@ def build_router(
                     else:
                         await show_plan(message, result)
                 except (DraftConflict, PlanConflict, NodeConflict, NoticeConflict,
-                        ReferralConflict, TrialConflict, ContentConflict, TicketConflict, ValueError):
+                        ReferralConflict, TrialConflict, ContentConflict, TicketConflict,
+                        ValueError):
                     await message.answer(
                         "Черновик устарел или уже обработан. Откройте актуальную карточку.",
                         reply_markup=ADMIN_MENU,
