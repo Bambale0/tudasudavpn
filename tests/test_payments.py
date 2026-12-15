@@ -34,6 +34,7 @@ from tudasudavpn.payments import (
     outbox,
     refund_observations,
 )
+from tudasudavpn.promotions import promotions
 
 
 class Gateway:
@@ -42,6 +43,7 @@ class Gateway:
         self.status = "pending"
         self.order = None
         self.amount = "990.00"
+        self.expected_amount = "990.00"
         self.test = True
         self.keys = []
         self.timeout = False
@@ -58,7 +60,7 @@ class Gateway:
         if request.method == "POST":
             self.keys.append(request.headers["Idempotence-Key"])
             payload = json.loads(request.content)
-            assert payload["amount"] == {"value": "990.00", "currency": "RUB"}
+            assert payload["amount"] == {"value": self.expected_amount, "currency": "RUB"}
             self.order = payload["metadata"]["order_id"]
             if self.timeout:
                 raise httpx.ReadTimeout("synthetic timeout")
@@ -189,6 +191,45 @@ def test_order_id_cannot_be_reused_for_another_user(setup):
     billing, _, order_id, plan_id = setup
     with pytest.raises(OrderConflict):
         billing.create_order(order_id, 456, plan_id, 1, "https://shop.example.invalid")
+
+
+def test_promo_reservation_serializes_redemptions_and_preserves_quote(setup):
+    billing, gateway, _, plan_id = setup
+    with billing.engine.begin() as db:
+        db.execute(users.insert().values(id=456))
+        db.execute(promotions.insert().values(
+            code="SAVE20", kind="percent", discount=20, bonus_days=5, max_orders=1, updated_by=999,
+        ))
+    promo_order_id = uuid4()
+    return_url = "https://shop.example.invalid"
+
+    def request(_):
+        return billing.create_order(
+            promo_order_id, 123, plan_id, 1, return_url, promo_code="save20",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, replay = list(pool.map(request, range(2)))
+    assert first == replay
+    assert (first["amount_kopecks"], first["discount_kopecks"], first["duration_days"]) == (
+        79200, 19800, 35,
+    )
+    with pytest.raises(OrderConflict):
+        billing.create_order(uuid4(), 456, plan_id, 1, return_url, promo_code="SAVE20")
+    with pytest.raises(OrderConflict):
+        billing.create_order(promo_order_id, 123, plan_id, 1, return_url)
+    with billing.engine.begin() as db:
+        db.execute(plans.update().where(plans.c.id == plan_id).values(
+            price_kopecks=150000, revision=2,
+        ))
+    gateway.expected_amount = gateway.amount = "792.00"
+    assert billing.reconcile(promo_order_id)["status"] == "pending"
+    assert request(0)["amount_kopecks"] == 79200
+    gateway.status = "canceled"
+    billing.verify_notification(gateway.id)
+    assert billing.create_order(
+        uuid4(), 456, plan_id, 2, return_url, promo_code="SAVE20",
+    )["amount_kopecks"] == 120000
 
 
 @pytest.mark.parametrize("value,expected", [("990", 99000), ("990.01", 99001), ("0.1", 10)])

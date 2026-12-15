@@ -140,6 +140,7 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
                 f'<p>{plan.duration_days} дн. · {amount // 100}.{amount % 100:02d} ₽</p>'
                 f'<form method="post" action="/orders">'
                 f'<input type="hidden" name="intent" value="{escape(intent)}">'
+                f'<label>Промокод (если есть) <input name="promo_code" maxlength="32"></label><br>'
                 f'<button type="submit">Перейти к оплате в ЮKassa</button></form></article>'
             )
         catalog_text = "".join(cards) or "<p>Доступных тарифов пока нет.</p>"
@@ -198,7 +199,10 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
         return RedirectResponse("/", status_code=303)
 
     @app.post("/orders")
-    def start_order(request: Request, intent: str = Form(max_length=1024)):
+    def start_order(
+        request: Request, intent: str = Form(max_length=1024),
+        promo_code: str | None = Form(default=None, max_length=32),
+    ):
         if "user_id" not in request.session:
             raise HTTPException(401, "Telegram login required")
         try:
@@ -215,11 +219,14 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
         try:
             billing.create_order(
                 order_id, request.session["user_id"], plan_id, revision,
-                f"{settings.origin}{location}",
+                f"{settings.origin}{location}", promo_code=promo_code or None,
             )
         except OrderConflict:
-            return page("Заказ недоступен", '<p><a href="/">Посмотреть тарифы</a></p>',
-                        status_code=409)
+            return page(
+                "Заказ недоступен",
+                '<p>Проверьте тариф и промокод.</p><p><a href="/">Посмотреть тарифы</a></p>',
+                status_code=409,
+            )
         try:
             order = billing.reconcile(order_id)
         except PaymentError:
@@ -248,6 +255,10 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
         elif order["refunded_kopecks"]:
             status = "Часть платежа возвращена. Доступ проверяется."
         content = f'<p>{escape(order["plan_name"])}</p><p>{status}</p>'
+        if order["promo_code"]:
+            discount = order["discount_kopecks"]
+            content += (f'<p>Скидка {discount // 100}.{discount % 100:02d} ₽. '
+                        f'Бонусные дни {order["promo_bonus_days"]}.</p>')
         with billing.engine.connect() as db:
             allowed = can_purchase(db, request.session["user_id"])
         if allowed and order["status"] == "pending" and order["checkout_url"]:
