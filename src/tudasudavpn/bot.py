@@ -1,6 +1,6 @@
 import asyncio
 import os
-from datetime import date, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO
 from uuid import UUID
 
@@ -33,6 +33,7 @@ from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict
 from tudasudavpn.notices import LABELS, NoticeConflict, Notices
 from tudasudavpn.payments import pending_fulfillment
+from tudasudavpn.promotions import PromoTerms, Promotions
 from tudasudavpn.reissues import ReissueConflict, Reissues
 from tudasudavpn.subscription_links import LinkConflict, SubscriptionLinks
 from tudasudavpn.support import Support, TicketConflict
@@ -66,6 +67,7 @@ ADMIN_MENU = keyboard(
     ("Уведомления", "admin:notices"),
     ("Пробный доступ", "admin:trial"),
     ("Финансы", "admin:finance:day"),
+    ("Промокоды", "admin:promos"),
     ("Обращения", "admin:tickets:0"),
     ("Редактор бота", "admin:content"),
     HOME,
@@ -162,6 +164,47 @@ def build_router(
 
     def broadcasts() -> Broadcasts:
         return Broadcasts(store.engine)
+
+    @router.message(Command("promo_add", "promo_state"))
+    async def edit_promo(message: Message) -> None:
+        actor = message.from_user
+        if actor is None or not is_private(message, actor.id):
+            return
+        if not can_admin(actor.id, message.chat.type, settings.admin_ids):
+            await message.answer("Доступ запрещён.")
+            return
+        tokens = (message.text or "").split()
+        command = tokens[0].split("@", 1)[0]
+        service = Promotions(store.engine)
+        try:
+            if command == "/promo_state":
+                _, code, revision, state = tokens
+                if state not in {"on", "off"}:
+                    raise ValueError
+                await service.set_enabled(actor.id, code, positive_id(revision), state == "on")
+            else:
+                _, code, amount, raw_bonus, limit, raw_date = tokens
+                if amount == "-":
+                    kind, discount = "bonus", 0
+                elif amount.endswith("%"):
+                    kind, discount = "percent", positive_id(amount[:-1])
+                else:
+                    kind, discount = "fixed", parse_rub(amount)
+                bonus = 0 if raw_bonus == "0" else positive_id(raw_bonus)
+                ends_at = None if raw_date == "-" else datetime.combine(
+                    date.fromisoformat(raw_date) + timedelta(days=1), time(), timezone.utc,
+                )
+                await service.add(actor.id, code, PromoTerms(
+                    kind, discount, bonus, positive_id(limit), ends_at,
+                ))
+        except (OverflowError, ValueError):
+            await message.answer(
+                "Проверьте код, условия акции или её текущую версию.",
+                reply_markup=keyboard(("Промокоды", "admin:promos")),
+            )
+            return
+        await message.answer("Настройки промокода сохранены.",
+                             reply_markup=keyboard(("Промокоды", "admin:promos")))
 
     @router.message(Command("content_edit", "content_reset", "content_photo"))
     async def edit_content(message: Message) -> None:
@@ -749,7 +792,7 @@ def build_router(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|news|news:on|news:off|"
         r"sub_link|sub_link_(?:rotate|confirm):[0-9]{1,19}|"
         r"key_(?:reissue|confirm):[0-9]{1,19}|"
-        r"admin|admin:overview|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
+        r"admin|admin:overview|admin:promos|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
         r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired))?|"
         r"admin:finance(?:csv)?:(?:day|week|month)|"
         r"admin:content(?::[a-z_]{1,24})?|"
@@ -781,6 +824,20 @@ def build_router(
             await show_home(message, user_id)
         elif action == "admin":
             await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+        elif action == "admin:promos":
+            recent = await Promotions(store.engine).recent()
+            lines = [
+                "/promo_add КОД СКИДКА ДНИ ЛИМИТ ДАТА",
+                "Скидка: 15%, сумма в рублях или «-» для бонусных дней.",
+                "Дата: ГГГГ-ММ-ДД включительно в UTC или «-» без даты.",
+            ]
+            for promo in recent:
+                state = "включён" if promo["enabled"] else "выключен"
+                lines.append(
+                    f'{promo["code"]} · {state} · версия {promo["revision"]}\n'
+                    f'/promo_state {promo["code"]} {promo["revision"]} on|off',
+                )
+            await message.answer("\n\n".join(lines), reply_markup=keyboard(ADMIN_HOME))
         elif action == "admin:content":
             await message.answer("Редактор бота", reply_markup=keyboard(
                 *((label, f"admin:content:{key}") for key, label in CONTENT_LABELS.items()),

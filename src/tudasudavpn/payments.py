@@ -16,6 +16,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tudasudavpn.bot_store import metadata, plans, users
+from tudasudavpn.promotions import PromoConflict, normalize_code, promotions
 
 log = logging.getLogger(__name__)
 orders = sa.Table(
@@ -27,6 +28,9 @@ orders = sa.Table(
     sa.Column("plan_name", sa.String(100), nullable=False),
     sa.Column("duration_days", sa.Integer(), nullable=False),
     sa.Column("amount_kopecks", sa.BigInteger(), nullable=False),
+    sa.Column("promo_code", sa.ForeignKey(promotions.c.code)),
+    sa.Column("discount_kopecks", sa.BigInteger(), nullable=False, server_default="0"),
+    sa.Column("promo_bonus_days", sa.Integer(), nullable=False, server_default="0"),
     sa.Column("refunded_kopecks", sa.BigInteger(), nullable=False, server_default="0"),
     sa.Column("currency", sa.String(3), nullable=False, server_default="RUB"),
     sa.Column("status", sa.String(16), nullable=False, server_default="creating"),
@@ -41,6 +45,11 @@ orders = sa.Table(
     sa.CheckConstraint("currency = 'RUB'", name="ck_order_currency"),
     sa.CheckConstraint("amount_kopecks > 0 AND duration_days > 0", name="ck_order_terms"),
     sa.CheckConstraint(
+        "discount_kopecks >= 0 AND promo_bonus_days >= 0 AND "
+        "(promo_code IS NOT NULL OR (discount_kopecks = 0 AND promo_bonus_days = 0))",
+        name="ck_order_promo_terms",
+    ),
+    sa.CheckConstraint(
         "refunded_kopecks BETWEEN 0 AND amount_kopecks", name="ck_order_refunded_amount",
     ),
     sa.CheckConstraint(
@@ -50,6 +59,8 @@ orders = sa.Table(
 sa.Index("ix_payment_orders_user_id", orders.c.user_id)
 sa.Index("ix_payment_orders_plan_id", orders.c.plan_id)
 sa.Index("ix_payment_orders_due", orders.c.status, orders.c.next_check)
+sa.Index("ix_payment_orders_promo_active", orders.c.promo_code, orders.c.user_id,
+         postgresql_where=sa.and_(orders.c.promo_code.is_not(None), orders.c.status != "canceled"))
 outbox = sa.Table(
     "payment_fulfillment", metadata,
     sa.Column("order_id", sa.ForeignKey(orders.c.id), primary_key=True),
@@ -223,17 +234,25 @@ class Billing:
 
     def create_order(
         self, order_id: UUID, user_id: int, plan_id: int, revision: int, return_url: str,
+        *, promo_code: str | None = None,
     ):
         """Call only from an authenticated web service; user_id is not client input."""
         return_url = https_url(return_url)
+        if promo_code is not None:
+            try:
+                promo_code = normalize_code(promo_code)
+            except PromoConflict:
+                raise OrderConflict("Promotion unavailable") from None
         with self.engine.begin() as db:
-            existing = db.execute(sa.select(orders).where(
-                orders.c.id == order_id,
-            )).mappings().one_or_none()
+            order_query = sa.select(orders).where(orders.c.id == order_id)
+            existing = db.execute(order_query).mappings().one_or_none()
             if existing is None:
                 plan = db.execute(sa.select(plans).where(
                     plans.c.id == plan_id,
                 ).with_for_update()).mappings().one_or_none()
+                # Another request for the same order may have committed while this plan was locked.
+                existing = db.execute(order_query).mappings().one_or_none()
+            if existing is None:
                 if (plan is None or not plan["published"] or not plan["price_kopecks"]
                         or plan["revision"] != revision):
                     raise OrderConflict("Tariff unavailable or changed")
@@ -242,18 +261,47 @@ class Billing:
                 ).with_for_update()).one_or_none()
                 if customer is None or customer.blocked:
                     raise OrderConflict("Customer unavailable")
+                discount, bonus_days = (0, 0) if promo_code is None else self._reserve_promo(
+                    db, promo_code, user_id, plan,
+                )
                 db.execute(insert(orders).values(
                     id=order_id, user_id=user_id, plan_id=plan_id, plan_revision=revision,
-                    plan_name=plan["name"], duration_days=plan["duration_days"],
-                    amount_kopecks=plan["price_kopecks"], return_url=return_url,
+                    plan_name=plan["name"], duration_days=plan["duration_days"] + bonus_days,
+                    amount_kopecks=plan["price_kopecks"] - discount, return_url=return_url,
+                    promo_code=promo_code, discount_kopecks=discount, promo_bonus_days=bonus_days,
                 ).on_conflict_do_nothing(index_elements=[orders.c.id]))
                 existing = db.execute(sa.select(orders).where(
                     orders.c.id == order_id,
                 )).mappings().one()
             if (existing["user_id"], existing["plan_id"], existing["plan_revision"],
-                    existing["return_url"]) != (user_id, plan_id, revision, return_url):
+                    existing["return_url"], existing["promo_code"]) != (
+                user_id, plan_id, revision, return_url, promo_code,
+            ):
                 raise OrderConflict("Order request ID conflict")
         return existing
+
+    @staticmethod
+    def _reserve_promo(db, code: str, user_id: int, plan) -> tuple[int, int]:
+        promo = db.execute(sa.select(promotions).where(
+            promotions.c.code == code, promotions.c.enabled,
+            sa.or_(promotions.c.ends_at.is_(None),
+                   promotions.c.ends_at > sa.func.clock_timestamp()),
+        ).with_for_update()).mappings().one_or_none()
+        if promo is None:
+            raise OrderConflict("Promotion unavailable")
+        count, own = db.execute(sa.select(
+            sa.func.count(), sa.func.count().filter(orders.c.user_id == user_id),
+        ).where(orders.c.promo_code == code, orders.c.status != "canceled")).one()
+        if own or count >= promo["max_orders"]:
+            raise OrderConflict("Promotion unavailable")
+        price = plan["price_kopecks"]
+        discount = promo["discount"]
+        if promo["kind"] == "percent":
+            discount = price * discount // 100
+        bonus = promo["bonus_days"]
+        if discount >= price or plan["duration_days"] + bonus >= 2**31:
+            raise OrderConflict("Promotion unavailable for this tariff")
+        return discount, bonus
 
     def apply(self, payment: Payment) -> None:
         """Only authenticated provider responses enter this method, not webhook JSON."""
