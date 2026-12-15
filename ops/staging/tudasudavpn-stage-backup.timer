@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily tuda suda VPN staging database backup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target
