@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from cryptography.fernet import Fernet
 from sqlalchemy.dialects.postgresql import insert
 
-from tudasudavpn.bot_store import subscriptions, users
+from tudasudavpn.bot_store import key_reissues, pending_key_reissue, subscriptions, users
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import Billing, billing_from_env, orders, outbox
@@ -180,6 +180,8 @@ class Fulfillment:
             ).with_for_update()).mappings().one()
             if customer["blocked"]:
                 return self._review(db, order_id, "customer_blocked")
+            if db.scalar(sa.select(pending_key_reissue(user_id))):
+                return "waiting_key_reissue"
             if db.scalar(sa.select(prepared_trial(user_id))):
                 return "waiting_previous_trial"
             other_pending = db.scalar(sa.select(sa.exists(
@@ -298,6 +300,8 @@ class Fulfillment:
                 return "review"
             if customer["blocked"]:
                 return review("customer_blocked")
+            if db.scalar(sa.select(pending_key_reissue(user_id))):
+                return "waiting_key_reissue"
             if db.scalar(sa.select(prepared_trial(user_id))):
                 return "waiting_previous_trial"
             if db.scalar(sa.select(sa.exists(sa.select(1).select_from(orders.join(outbox)).where(
@@ -334,6 +338,59 @@ class Fulfillment:
                 ))
                 return "review"
             return self._advance(db, trial, trial, trials, trials.c.user_id, user_id)
+
+    def process_reissue(self, reissue_id: int) -> str:
+        with self.engine.begin() as db:
+            match = key_reissues.c.id == reissue_id
+            job = db.execute(sa.select(key_reissues).where(
+                match,
+            ).with_for_update()).mappings().one_or_none()
+            if job is None or job["processed_at"] is not None:
+                return "complete"
+            if job["review_reason"] is not None:
+                return "review"
+            user_id = job["user_id"]
+            user = db.execute(sa.select(users).where(
+                users.c.id == user_id,
+            ).with_for_update()).mappings().one()
+            now = db.scalar(sa.select(sa.func.clock_timestamp()))
+            active = (subscriptions.c.user_id == user_id) & (
+                subscriptions.c.expires_at > now
+            ) & subscriptions.c.revoked_at.is_(None)
+            expiry = db.scalar(sa.select(subscriptions.c.expires_at).where(
+                active,
+            ).with_for_update())
+            assigned = db.execute(sa.select(assignments).where(
+                assignments.c.user_id == user_id, assignments.c.key_id == job["key_id"],
+                assignments.c.node_id == job["node_id"],
+            )).mappings().one_or_none()
+            if (user["blocked"] or user["access_revision"] != job["access_revision"]
+                    or assigned is None or expiry is None):
+                db.execute(key_reissues.update().where(match).values(
+                    review_reason="customer_access_changed",
+                ))
+                return "review"
+            candidate = next((node for node in self.pool if node.node_id == job["node_id"]), None)
+            if candidate is None:
+                return "waiting_test_node"
+            node, keys = self.control.locked_snapshot(db, candidate.node_id)
+            credential = next((key for key in keys if key.key_id == job["key_id"]), None)
+            if credential is None or credential.expires_at != int(expiry.timestamp()):
+                db.execute(key_reissues.update().where(match).values(
+                    review_reason="target_credential_changed",
+                ))
+                return "review"
+            if (not self._available(candidate, node, now)
+                    or node["applied_revision"] != node["desired_revision"]
+                    or node["applied_revision"] < job["node_revision"]
+                    or node["last_ack_at"] is None
+                    or node["last_ack_at"] < now - timedelta(seconds=candidate.freshness_seconds)):
+                return "waiting_ack"
+            db.execute(subscriptions.update().where(active).values(
+                encrypted_config=assigned["encrypted_config"],
+            ))
+            db.execute(key_reissues.update().where(match).values(processed_at=now))
+            return "complete"
 
     def _advance(self, db, row, job, job_table, job_key, job_id) -> str:
         """Shared desired-state and fresh ACK transition for paid and manual requests."""
@@ -435,6 +492,10 @@ class Fulfillment:
         return "waiting_ack"
 
     def run_due(self, *, limit: int = 20, retry_seconds: int = 60) -> int:
+        reissues = self._run_due(
+            key_reissues, key_reissues.c.id, self.process_reissue, limit, retry_seconds,
+            key_reissues.c.processed_at.is_(None),
+        )
         refunded = sa.exists(sa.select(1).where(
             orders.c.id == outbox.c.order_id, orders.c.refunded_kopecks > 0,
         ))
@@ -450,7 +511,7 @@ class Fulfillment:
             trials, trials.c.user_id, self.process_trial, limit, retry_seconds,
             trials.c.processed_at.is_(None),
         )
-        return paid + manual + refunds + trial
+        return paid + manual + refunds + trial + reissues
 
     def _run_due(self, table, key, process, limit, retry_seconds, *conditions) -> int:
         if not 1 <= limit <= 100 or not 1 <= retry_seconds <= 3600:

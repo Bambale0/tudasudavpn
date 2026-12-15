@@ -32,6 +32,7 @@ from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict
 from tudasudavpn.notices import LABELS, NoticeConflict, Notices
 from tudasudavpn.payments import pending_fulfillment
+from tudasudavpn.reissues import ReissueConflict, Reissues
 from tudasudavpn.support import Support, TicketConflict
 from tudasudavpn.trials import TrialConflict, Trials
 
@@ -705,6 +706,13 @@ def build_router(
         buttons = [HOME]
         if subscription.active and subscription.has_config and cipher is not None:
             buttons = [("Скачать конфигурацию", "config"), ("Показать QR", "qr"), HOME]
+        if subscription.active and cipher is not None and control_cipher is not None:
+            reissues = Reissues(store.engine, control_cipher, cipher)
+            changing, revision = await reissues.status(user_id)
+            if changing:
+                notice += "\nНовый ключ ждёт подтверждения VPN-сервера."
+            elif revision is not None:
+                buttons.insert(-1, ("Перевыпустить ключ", f"key_reissue:{revision}"))
         await message.answer(
             f"{subscription.plan_name}\nСтатус: {status}\nДо {expiry:%d.%m.%Y %H:%M} UTC{notice}",
             reply_markup=keyboard(*buttons),
@@ -734,6 +742,7 @@ def build_router(
 
     @router.callback_query(F.data.regexp(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|news|news:on|news:off|"
+        r"key_(?:reissue|confirm):[0-9]{1,19}|"
         r"admin|admin:overview|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
         r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired))?|"
         r"admin:finance(?:csv)?:(?:day|week|month)|"
@@ -1065,6 +1074,26 @@ def build_router(
                     reply_markup=keyboard(("Все тарифы", "admin:catalog:0")),
                 )
         elif action == "subscription":
+            await show_subscription(message, user_id)
+        elif action.startswith("key_reissue:"):
+            revision = action.rsplit(":", 1)[1]
+            await message.answer(
+                "Перевыпустить ключ? Старый ключ перестанет открывать новые подключения.",
+                reply_markup=keyboard(("Подтвердить", f"key_confirm:{revision}"),
+                                      ("К подписке", "subscription")),
+            )
+        elif action.startswith("key_confirm:"):
+            try:
+                if cipher is None or control_cipher is None:
+                    raise ReissueConflict
+                revision = positive_id(action.rsplit(":", 1)[1])
+                await Reissues(store.engine, control_cipher, cipher).prepare(user_id, revision)
+            except (ReissueConflict, ValueError):
+                await message.answer(
+                    "Ключ сейчас нельзя перевыпустить. Откройте актуальную подписку.",
+                    reply_markup=keyboard(("К подписке", "subscription")),
+                )
+                return
             await show_subscription(message, user_id)
         elif action in {"config", "qr"}:
             await send_config(message, user_id, qr=action == "qr")

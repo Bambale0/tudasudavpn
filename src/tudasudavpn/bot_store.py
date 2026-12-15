@@ -17,6 +17,36 @@ users = sa.Table(
     sa.CheckConstraint("access_revision > 0", name="ck_telegram_access_revision"),
     sa.CheckConstraint("id > 0 AND id < 4503599627370496", name="ck_telegram_user_id"),
 )
+key_reissues = sa.Table(
+    "vpn_key_reissues", metadata,
+    sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),
+    sa.Column("user_id", sa.ForeignKey(users.c.id), nullable=False),
+    sa.Column("key_id", sa.Uuid(), nullable=False),
+    sa.Column("node_id", sa.Uuid(), nullable=False),
+    sa.Column("node_revision", sa.BigInteger(), nullable=False),
+    sa.Column("access_revision", sa.BigInteger(), nullable=False),
+    sa.Column("next_attempt", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+    sa.Column("processed_at", sa.DateTime(timezone=True)),
+    sa.Column("review_reason", sa.String(64)),
+)
+sa.Index("uq_pending_key_reissue", key_reissues.c.user_id, unique=True,
+         postgresql_where=sa.and_(key_reissues.c.processed_at.is_(None),
+                                   key_reissues.c.review_reason.is_(None)))
+sa.Index("ix_key_reissue_due", key_reissues.c.next_attempt, key_reissues.c.id,
+         postgresql_where=sa.and_(key_reissues.c.processed_at.is_(None),
+                                   key_reissues.c.review_reason.is_(None)))
+
+
+def pending_key_reissue(user_id: int):
+    return sa.exists(sa.select(1).where(
+        key_reissues.c.user_id == user_id, key_reissues.c.processed_at.is_(None),
+        key_reissues.c.review_reason.is_(None),
+    ))
+
+
 plans = sa.Table(
     "vpn_plans", metadata,
     sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),
