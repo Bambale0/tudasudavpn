@@ -61,12 +61,13 @@ class TestNode:
 
 class Fulfillment:
     def __init__(
-        self, billing: Billing, control: ControlStore, cipher: Fernet,
+        self, billing: Billing | None, control: ControlStore, cipher: Fernet,
         node: TestNode | tuple[TestNode, ...],
     ):
-        if billing.engine is not control.engine:
+        if billing is not None and billing.engine is not control.engine:
             raise ValueError("Fulfillment requires one transactional database")
         self.billing = billing
+        self.engine = control.engine
         self.control = control
         self.cipher = cipher
         configured = (node,) if isinstance(node, TestNode) else node
@@ -121,11 +122,13 @@ class Fulfillment:
         return "review"
 
     def process(self, order_id: UUID) -> str:
+        if self.billing is None:
+            return "payments_disabled"
         # Re-read provider before granting or finalizing. Never hold DB locks over HTTP.
         order = self.billing.order(order_id)
         if order is None or order["status"] != "paid" or not order["provider_id"]:
             return "waiting_payment"
-        with self.billing.engine.connect() as db:
+        with self.engine.connect() as db:
             job = db.execute(sa.select(outbox).where(
                 outbox.c.order_id == order_id,
             )).mappings().one_or_none()
@@ -147,7 +150,7 @@ class Fulfillment:
             and payment.status == "succeeded" and payment.paid and not payment.refunded
         )
 
-        with self.billing.engine.begin() as db:
+        with self.engine.begin() as db:
             # One order and one user at a time; all writers follow order -> user -> node.
             row = db.execute(sa.select(orders).where(
                 orders.c.id == order_id,
@@ -187,7 +190,7 @@ class Fulfillment:
             return self._advance(db, row, job, outbox, outbox.c.order_id, order_id)
 
     def process_refund(self, order_id: UUID) -> str:
-        with self.billing.engine.begin() as db:
+        with self.engine.begin() as db:
             order = db.execute(sa.select(orders).where(
                 orders.c.id == order_id,
             ).with_for_update()).mappings().one_or_none()
@@ -264,7 +267,7 @@ class Fulfillment:
         return node_id, new_revision
 
     def process_manual(self, grant_id: UUID) -> str:
-        with self.billing.engine.begin() as db:
+        with self.engine.begin() as db:
             job = db.execute(sa.select(grants).where(
                 grants.c.id == grant_id,
             ).with_for_update()).mappings().one_or_none()
@@ -401,8 +404,10 @@ class Fulfillment:
         ))
         refunds = self._run_due(outbox, outbox.c.order_id, self.process_refund, limit,
                                 retry_seconds, refunded, outbox.c.refund_reconciled_at.is_(None))
-        paid = self._run_due(outbox, outbox.c.order_id, self.process, limit, retry_seconds,
-                             ~refunded, outbox.c.processed_at.is_(None))
+        paid = 0
+        if self.billing is not None:
+            paid = self._run_due(outbox, outbox.c.order_id, self.process, limit, retry_seconds,
+                                 ~refunded, outbox.c.processed_at.is_(None))
         manual = self._run_due(grants, grants.c.id, self.process_manual, limit, retry_seconds,
                                grants.c.confirmed_at.is_not(None), grants.c.processed_at.is_(None))
         return paid + manual + refunds
@@ -410,7 +415,7 @@ class Fulfillment:
     def _run_due(self, table, key, process, limit, retry_seconds, *conditions) -> int:
         if not 1 <= limit <= 100 or not 1 <= retry_seconds <= 3600:
             raise ValueError("Invalid fulfillment worker limits")
-        with self.billing.engine.begin() as db:
+        with self.engine.begin() as db:
             ids = db.execute(sa.select(key).where(
                 table.c.review_reason.is_(None),
                 table.c.next_attempt <= sa.func.now(), *conditions,
@@ -448,18 +453,22 @@ def main() -> None:
     interval = int(os.environ.get("FULFILLMENT_POLL_SECONDS", "15"))
     if not 1 <= interval <= 3600:
         raise ValueError("Invalid fulfillment polling interval")
-    billing = billing_from_env()
+    billing = None if os.environ.get("VPN_TEST_MANUAL_ONLY") == "1" else billing_from_env()
+    engine = billing.engine if billing else sa.create_engine(
+        os.environ["DATABASE_URL"], hide_parameters=True, pool_pre_ping=True,
+    )
     try:
         worker = Fulfillment(
-            billing, ControlStore(billing.engine, Fernet(os.environ["CONTROL_ENCRYPTION_KEY"])),
+            billing, ControlStore(engine, Fernet(os.environ["CONTROL_ENCRYPTION_KEY"])),
             Fernet(os.environ["VPN_CONFIG_KEY"]), node,
         )
         while True:
             worker.run_due(retry_seconds=interval)
             time.sleep(interval)
     finally:
-        billing.provider.http.close()
-        billing.engine.dispose()
+        if billing is not None:
+            billing.provider.http.close()
+        engine.dispose()
 
 
 if __name__ == "__main__":

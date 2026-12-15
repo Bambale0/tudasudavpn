@@ -243,6 +243,19 @@ def manual_request(stage, *, user=123, confirmed=True, days=15):
     return grant_id
 
 
+def test_manual_only_worker_leaves_paid_order_queued_without_provider(stage):
+    order_id = stage.pay()
+    grant_id = manual_request(stage)
+    worker = Fulfillment(None, stage.control, stage.cipher, stage.worker.pool)
+    assert worker.run_due() == 1
+    snapshot = stage.ack()
+    assert len(snapshot.credentials) == 1
+    assert worker.process_manual(grant_id) == "complete"
+    assert worker.process(order_id) == "payments_disabled"
+    assert stage.job(order_id)["node_revision"] is None
+    stage.provider.get.assert_not_called()
+
+
 def test_manual_grant_and_extension_share_ack_without_payments(stage):
     grant = manual_request(stage)
     with ThreadPoolExecutor(max_workers=2) as pool:
