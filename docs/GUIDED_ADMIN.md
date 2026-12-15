@@ -18,7 +18,7 @@ confirm these flows. A lost response may require opening the relevant
 card again, not repeating a financial operation. An abandoned draft is
 replaced on the next wizard start; at most one row per administrator.
 
-This PR covers these specific flows, not a complete bot UX audit. Promo/referral rules, support and content commands remain follow-up work. No deployment or real payments are enabled here.
+This PR covers these specific flows, not a complete bot UX audit. Support and content commands remain follow-up work. No deployment or real payments are enabled here.
 
 Audience preview creation and draft consumption share one transaction. If a
 Telegram response is lost, the saved campaign remains visible under Broadcasts.
@@ -30,3 +30,12 @@ plan revision is checked when materializing the grant, and repeated replies
 cannot duplicate the draft. Server settings open label and capacity prompts
 with a preview; the audited node setting update and wizard consumption commit
 in one transaction. Existing /grant and /node_edit commands still work.
+
+Marketing settings use the same draft store. Promo creation accepts code,
+discount (percentage, RUB or bonus-only), bonus days, redemption limit and
+optional UTC end date; enabling/disabling an existing code requires preview.
+The referral rule selects a published tariff, bonus days and hold days;
+turning the program off does not cancel already attributed rewards. Notice
+rules retain their existing enabled state when editing text or timing; toggling
+is separately confirmed. All save operations reuse the existing validation and
+revision guards in one transaction. Legacy commands remain supported.

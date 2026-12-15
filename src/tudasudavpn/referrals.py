@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tudasudavpn.bot_store import metadata, plans, users
 from tudasudavpn.manual_grants import grants, pending_grant
@@ -85,33 +85,40 @@ class Referrals:
         async with self.engine.connect() as db:
             return (await db.execute(sa.select(referral_rule))).mappings().one_or_none()
 
-    async def configure(self, actor, revision, enabled, plan_id=None, days=None, hold=None):
+    async def configure(
+        self, actor, revision, enabled, plan_id=None, days=None, hold=None, *,
+        db: AsyncConnection | None = None,
+    ):
         if enabled and (
             type(days) is not int or type(hold) is not int
             or not 1 <= days <= 3650 or not 0 <= hold <= 365
         ):
             raise ReferralConflict
-        async with self.engine.begin() as db:
-            if enabled and not await db.scalar(sa.select(sa.exists(
-                sa.select(1).where(plans.c.id == plan_id, plans.c.published),
-            ))):
-                raise ReferralConflict
-            if revision == 0:
-                statement = insert(referral_rule).values(
-                    id=1, revision=1, enabled=enabled, plan_id=plan_id if enabled else None,
-                    bonus_days=days if enabled else None, hold_days=hold if enabled else None,
-                    updated_by=actor,
-                ).on_conflict_do_nothing(index_elements=[referral_rule.c.id])
-            else:
-                changes = {"enabled": enabled, "revision": revision + 1, "updated_by": actor}
-                if enabled:
-                    changes.update(plan_id=plan_id, bonus_days=days, hold_days=hold)
-                statement = referral_rule.update().where(
-                    referral_rule.c.id == 1, referral_rule.c.revision == revision,
-                ).values(**changes)
-            result = await db.execute(statement.returning(referral_rule.c.id))
-            if result.scalar_one_or_none() is None:
-                raise ReferralConflict
+        if db is None:
+            async with self.engine.begin() as connection:
+                return await self.configure(
+                    actor, revision, enabled, plan_id, days, hold, db=connection,
+                )
+        if enabled and not await db.scalar(sa.select(sa.exists(
+            sa.select(1).where(plans.c.id == plan_id, plans.c.published),
+        ))):
+            raise ReferralConflict
+        if revision == 0:
+            statement = insert(referral_rule).values(
+                id=1, revision=1, enabled=enabled, plan_id=plan_id if enabled else None,
+                bonus_days=days if enabled else None, hold_days=hold if enabled else None,
+                updated_by=actor,
+            ).on_conflict_do_nothing(index_elements=[referral_rule.c.id])
+        else:
+            changes = {"enabled": enabled, "revision": revision + 1, "updated_by": actor}
+            if enabled:
+                changes.update(plan_id=plan_id, bonus_days=days, hold_days=hold)
+            statement = referral_rule.update().where(
+                referral_rule.c.id == 1, referral_rule.c.revision == revision,
+            ).values(**changes)
+        result = await db.execute(statement.returning(referral_rule.c.id))
+        if result.scalar_one_or_none() is None:
+            raise ReferralConflict
 
     async def register(self, user_id: int, code: str | None, protected=frozenset()):
         """Attribution is committed only with the first ever account insertion."""

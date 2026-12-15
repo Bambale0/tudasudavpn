@@ -33,9 +33,9 @@ from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
 from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict, metrics_text
-from tudasudavpn.notices import LABELS, NoticeConflict, Notices
+from tudasudavpn.notices import LABELS, MAX_OFFSET_HOURS, NoticeConflict, Notices, validate_notice
 from tudasudavpn.payments import pending_fulfillment
-from tudasudavpn.promotions import PromoTerms, Promotions
+from tudasudavpn.promotions import PromoTerms, Promotions, normalize_code
 from tudasudavpn.referrals import ReferralConflict, Referrals, parse_referral
 from tudasudavpn.reissues import ReissueConflict, Reissues
 from tudasudavpn.subscription_links import LinkConflict, SubscriptionLinks
@@ -98,6 +98,22 @@ def parse_rub(raw: str) -> int:
                          or len(fraction) > 2))):
         raise ValueError
     return positive_id(str(int(whole) * 100 + int(fraction.ljust(2, "0") or "0")))
+
+
+def promo_expiry(raw: str):
+    if raw == "-":
+        return None
+    day = date.fromisoformat(raw)
+    if day.isoformat() != raw:
+        raise ValueError
+    return datetime.combine(day + timedelta(days=1), time(), timezone.utc)
+
+
+def promo_terms(data: dict) -> PromoTerms:
+    return PromoTerms(
+        data["promo_kind"], data["discount"], data["bonus_days"],
+        data["max_orders"], promo_expiry(data["promo_end"]),
+    )
 
 
 def parse_terms(raw: str) -> PlanTerms:
@@ -183,8 +199,6 @@ def build_router(
             f"Партнёрская программа: {state}",
             f"Приглашено: {invited} · одобрено: {approved} · выдано: {delivered}",
             f"Возврат по бонусному заказу: {refunded} (ручная проверка)",
-            f"/ref_config {revision} on ID_тарифа Дни_бонуса Дни_ожидания",
-            f"/ref_config {revision} off",
             "Настройки применяются к новым приглашениям.",
             "Бонусные заявки требуют подтверждения.",
         ]
@@ -193,7 +207,9 @@ def build_router(
                 f"Бонус: {rule['bonus_days']} дн. · ожидание: {rule['hold_days']} дн."
             )
         rows = await service.candidates(offset, PAGE_SIZE + 1)
-        buttons = []
+        buttons = [("Настроить программу", f"admin:rf:{revision:x}:1")]
+        if rule and rule["enabled"]:
+            buttons.append(("Выключить программу", f"admin:rf:{revision:x}:0"))
         for row in rows[:PAGE_SIZE]:
             invitee, order = row["invitee_id"], row["order_id"].hex
             buttons.append((
@@ -230,6 +246,57 @@ def build_router(
             await message.answer("Настройки не сохранены. Откройте актуальную карточку.")
             return
         await show_referrals(message)
+
+    async def show_promos(message: Message, page: int = 0):
+        recent = await Promotions(store.engine).recent(page * PAGE_SIZE, PAGE_SIZE + 1)
+        buttons = [("➕ Создать промокод", "admin:promo_new")]
+        lines = ["Промокоды"]
+        for promo in recent[:PAGE_SIZE]:
+            code, revision = promo["code"], promo["revision"]
+            state = "включён" if promo["enabled"] else "выключен"
+            if promo["kind"] == "percent":
+                discount = f'{promo["discount"]}%'
+            elif promo["kind"] == "fixed":
+                discount = f'{signed_rub(promo["discount"])} ₽'
+            else:
+                discount = "нет скидки"
+            lines.append(
+                f'{code} · {state} · {discount} · +{promo["bonus_days"]} дн. '
+                f'· лимит {promo["max_orders"]}',
+            )
+            target = 0 if promo["enabled"] else 1
+            buttons.append((
+                f"{'Выключить' if promo['enabled'] else 'Включить'} {code}",
+                f"admin:ps:{code}:{revision:x}:{target}",
+            ))
+        if page:
+            buttons.append(("Назад", f"admin:promos:{page - 1}"))
+        if len(recent) > PAGE_SIZE:
+            buttons.append(("Далее", f"admin:promos:{page + 1}"))
+        buttons.append(ADMIN_HOME)
+        await message.answer("\n".join(lines), reply_markup=keyboard(*buttons), parse_mode=None)
+
+    async def show_notice(message: Message, kind: str):
+        row = next((item for item in await Notices(store.engine).list_rules()
+                    if item["kind"] == kind), None)
+        if row is None:
+            await message.answer("Настройка недоступна.", reply_markup=ADMIN_MENU)
+            return
+        state = "включено" if row["enabled"] else "выключено"
+        template = "{plan}" if kind == "payment" else "{plan}, {expiry}"
+        revision = row["revision"]
+        target = 0 if row["enabled"] else 1
+        await message.answer(
+            f'{LABELS[kind]} · {state}\n\n{row["body"]}\n\n'
+            f'Часы: {row["offset_hours"]}\nПеременные: {template}',
+            reply_markup=keyboard(
+                ("Изменить текст и время", f"admin:nt:{kind}:{revision:x}"),
+                ("Выключить" if row["enabled"] else "Включить",
+                 f"admin:ns:{kind}:{revision:x}:{target}"),
+                ("Уведомления", "admin:notices"), ADMIN_HOME,
+            ),
+            parse_mode=None,
+        )
 
     def broadcasts() -> Broadcasts:
         return Broadcasts(store.engine)
@@ -609,6 +676,15 @@ def build_router(
         "grant_days": "Введите число дней или «-», чтобы использовать срок тарифа.",
         "node_label": "Введите название сервера (до 80 символов).",
         "node_capacity": "Введите максимальное число ключей или «-» для снятия лимита.",
+        "promo_code": "Введите код: 3–32 латинских символа, цифры или дефис.",
+        "promo_amount": "Введите скидку: 15%, сумму в рублях или «-» для бонусных дней.",
+        "bonus_days": "Введите число бонусных дней (0 — без бонуса при скидке).",
+        "max_orders": "Введите максимальное количество применений промокода.",
+        "promo_end": "Введите последний день действия ГГГГ-ММ-ДД (UTC) или «-» без даты.",
+        "ref_days": "Введите число бонусных дней за приглашение (1–3650).",
+        "ref_hold": "Введите число дней ожидания после выдачи VPN (0–365).",
+        "notice_hours": "Введите число часов. Для напоминания — до окончания подписки.",
+        "notice_body": "Введите текст уведомления (до 1000 символов).",
     }
 
     async def ask_input(message: Message, row, prefix: str = ""):
@@ -635,7 +711,36 @@ def build_router(
 
     async def input_preview(message: Message, row):
         data = row["data"]
-        if row["kind"] == "node_edit":
+        if row["kind"] == "promo_new":
+            terms = promo_terms(data)
+            discount = (
+                f"{terms.discount}%" if terms.kind == "percent" else
+                f"{signed_rub(terms.discount)} ₽" if terms.kind == "fixed" else "нет скидки"
+            )
+            summary = (
+                f"Промокод: {data['promo_code']}\nСкидка: {discount}\n"
+                f"Бонус: {terms.bonus_days} дн. · лимит: {terms.max_orders}\n"
+                f"Последний день: {data['promo_end']} (UTC; «-» без даты)\n"
+                "После сохранения код будет доступен для новых заказов."
+            )
+        elif row["kind"] == "promo_state":
+            state = "Включить" if data["enabled"] else "Выключить"
+            summary = f"{state} промокод {data['promo_code']}?"
+        elif row["kind"] == "ref_rule":
+            if data["enabled"]:
+                summary = (
+                    f"Включить партнёрскую программу\nТариф: {data['plan_name']}\n"
+                    f"Бонус: {data['ref_days']} дн. · ожидание: {data['ref_hold']} дн."
+                )
+            else:
+                summary = "Выключить новые приглашения? Обещанные бонусы сохраняются."
+        elif row["kind"] == "notice":
+            state = "включено" if data["enabled"] else "выключено"
+            summary = (
+                f"{LABELS[data['notice_kind']]} · {state}\nЧасы: {data['notice_hours']}\n"
+                f"{data['notice_body']}"
+            )
+        elif row["kind"] == "node_edit":
             capacity = data["node_capacity"] if data["node_capacity"] is not None else "без лимита"
             summary = f"{data['node_label']}\nВместимость: {capacity}"
         elif row["kind"] == "plan_rub":
@@ -663,6 +768,28 @@ def build_router(
 
     async def apply_input(db, row):
         data, actor = row["data"], row["actor_id"]
+        if row["kind"] == "promo_new":
+            await Promotions(store.engine).add(
+                actor, data["promo_code"], promo_terms(data), db=db,
+            )
+            return "promos"
+        if row["kind"] == "promo_state":
+            await Promotions(store.engine).set_enabled(
+                actor, data["promo_code"], data["revision"], data["enabled"], db=db,
+            )
+            return "promos"
+        if row["kind"] == "ref_rule":
+            await Referrals(store.engine).configure(
+                actor, data["revision"], data["enabled"], data.get("plan_id"),
+                data.get("ref_days"), data.get("ref_hold"), db=db,
+            )
+            return "referrals"
+        if row["kind"] == "notice":
+            await Notices(store.engine).edit(
+                actor, data["notice_kind"], data["revision"], data["enabled"],
+                data["notice_hours"], data["notice_body"], db=db,
+            )
+            return "notice:" + data["notice_kind"]
         if row["kind"] == "node_edit":
             node_id = UUID(hex=data["node_id"])
             await node_admin().edit(
@@ -741,7 +868,53 @@ def build_router(
                 request = await admin_drafts().finish_reply(row, create_grant)
                 await grant_preview(message, request)
                 return
-            if step == "node_label":
+            if step == "promo_code":
+                data["promo_code"], next_step = normalize_code(raw), "promo_amount"
+            elif step == "promo_amount":
+                if raw == "-":
+                    kind, discount = "bonus", 0
+                elif raw.endswith("%"):
+                    kind, discount = "percent", positive_id(raw[:-1])
+                    if discount > 99:
+                        raise ValueError
+                else:
+                    kind, discount = "fixed", parse_rub(raw)
+                data.update(promo_kind=kind, discount=discount)
+                next_step = "bonus_days"
+            elif step == "bonus_days":
+                bonus = 0 if raw == "0" else positive_id(raw)
+                if bonus >= 2**31 or (data["promo_kind"] == "bonus" and bonus == 0):
+                    raise ValueError
+                data["bonus_days"], next_step = bonus, "max_orders"
+            elif step == "max_orders":
+                limit = positive_id(raw)
+                if limit >= 2**31:
+                    raise ValueError
+                data["max_orders"], next_step = limit, "promo_end"
+            elif step == "promo_end":
+                data["promo_end"], next_step = raw, "confirm"
+                promo_terms(data)
+            elif step == "ref_days":
+                days = positive_id(raw)
+                if days > 3650:
+                    raise ValueError
+                data["ref_days"], next_step = days, "ref_hold"
+            elif step == "ref_hold":
+                hold = 0 if raw == "0" else positive_id(raw)
+                if hold > 365:
+                    raise ValueError
+                data["ref_hold"], next_step = hold, "confirm"
+            elif step == "notice_hours":
+                hours = 0 if raw == "0" else positive_id(raw)
+                if hours > MAX_OFFSET_HOURS or (data["notice_kind"] == "reminder" and not hours):
+                    raise ValueError
+                data["notice_hours"], next_step = hours, "notice_body"
+            elif step == "notice_body":
+                data["notice_body"] = validate_notice(
+                    data["notice_kind"], data["revision"], data["notice_hours"], raw,
+                )
+                next_step = "confirm"
+            elif step == "node_label":
                 if not 1 <= len(raw) <= 80 or not raw.isprintable():
                     raise ValueError
                 data["node_label"], next_step = raw, "node_capacity"
@@ -771,7 +944,7 @@ def build_router(
                 await input_preview(message, updated)
             else:
                 await ask_input(message, updated)
-        except ValueError:
+        except (ValueError, OverflowError):
             await message.answer(
                 "Неверное значение. Ответьте ещё раз на исходный запрос или /cancel.",
             )
@@ -852,7 +1025,10 @@ def build_router(
         await message.answer("\n".join(lines), reply_markup=keyboard(*buttons))
 
     async def grant_plans(message: Message, row, page: int):
-        plans = await store.list_plans(page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=True)
+        referral = row["kind"] == "ref_rule"
+        plans = await store.list_plans(
+            page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=not referral,
+        )
         token = row["id"].hex
         buttons = [
             (f"{plan.name[:40]} · {plan.duration_days} дн.", f"admin:gs:{token}:{plan.id:x}")
@@ -863,9 +1039,10 @@ def build_router(
         if len(plans) > PAGE_SIZE:
             buttons.append(("Далее", f"admin:gp:{token}:{page + 1}"))
         buttons.append(("Отмена", f"admin:dcancel:{token}"))
+        title = ("Выберите опубликованный тариф для бонуса." if referral
+                 else f"Выберите тариф для пользователя {row['data']['target']}.")
         await message.answer(
-            f"Выберите тариф для пользователя {row['data']['target']}."
-            if plans else "Нет доступных тарифов на этой странице.",
+            title if plans else "Нет доступных тарифов на этой странице.",
             reply_markup=keyboard(*buttons),
         )
 
@@ -1066,6 +1243,11 @@ def build_router(
         r"news|news:on|news:off|"
         r"referral|admin:referrals:[0-9]{1,9}|admin:ref[pc]:[0-9]{1,16}:[0-9a-f]{32}|"
         r"admin:find|admin:p[er]:[0-9]{1,19}:[0-9]{1,19}|"
+        r"admin:promo_new|admin:promos:[0-9]{1,9}|"
+        r"admin:ps:[A-Z0-9][A-Z0-9-]{2,31}:[0-9a-f]{1,16}:[01]|"
+        r"admin:rf:[0-9a-f]{1,16}:[01]|"
+        r"admin:nt:(?:payment|ready|reminder|expired):[0-9a-f]{1,16}|"
+        r"admin:ns:(?:payment|ready|reminder|expired):[0-9a-f]{1,16}:[01]|"
         r"admin:d(?:save|cancel):[0-9a-f]{32}|admin:bnew:(?:all|active|inactive)|"
         r"sub_link|sub_link_(?:rotate|confirm):[0-9]{1,19}|"
         r"key_(?:reissue|confirm):[0-9]{1,19}|"
@@ -1142,20 +1324,43 @@ def build_router(
                     )
                 except ReferralConflict:
                     await message.answer("Заказ не подходит или бонус уже обработан.")
-        elif action == "admin:promos":
-            recent = await Promotions(store.engine).recent()
-            lines = [
-                "/promo_add КОД СКИДКА ДНИ ЛИМИТ ДАТА",
-                "Скидка: 15%, сумма в рублях или «-» для бонусных дней.",
-                "Дата: ГГГГ-ММ-ДД включительно в UTC или «-» без даты.",
-            ]
-            for promo in recent:
-                state = "включён" if promo["enabled"] else "выключен"
-                lines.append(
-                    f'{promo["code"]} · {state} · версия {promo["revision"]}\n'
-                    f'/promo_state {promo["code"]} {promo["revision"]} on|off',
-                )
-            await message.answer("\n\n".join(lines), reply_markup=keyboard(ADMIN_HOME))
+        elif action == "admin:promos" or action.startswith("admin:promos:"):
+            page = 0 if action == "admin:promos" else int(action.rsplit(":", 1)[1])
+            await show_promos(message, page)
+        elif action == "admin:promo_new":
+            await start_input(message, user_id, "promo_new", "promo_code", {})
+        elif action.startswith("admin:ps:"):
+            _, _, code, raw_revision, target = action.split(":")
+            row = await Promotions(store.engine).get(code)
+            revision = int(raw_revision, 16)
+            if row is None or row["revision"] != revision or row["enabled"] == (target == "1"):
+                await message.answer("Промокод изменился. Откройте список заново.",
+                                     reply_markup=keyboard(("Промокоды", "admin:promos")))
+            else:
+                draft = await admin_drafts().begin(user_id, "promo_state", "confirm", {
+                    "promo_code": code, "revision": revision, "enabled": target == "1",
+                })
+                await input_preview(message, draft)
+        elif action.startswith("admin:rf:"):
+            _, _, raw_revision, target = action.split(":")
+            revision = int(raw_revision, 16)
+            rule = await Referrals(store.engine).rule()
+            if revision != (rule["revision"] if rule else 0):
+                await message.answer("Настройки изменились. Откройте раздел заново.",
+                                     reply_markup=keyboard(("Партнёрская программа",
+                                                           "admin:referrals:0")))
+            elif target == "1":
+                draft = await admin_drafts().begin(user_id, "ref_rule", "select", {
+                    "revision": revision, "enabled": True,
+                })
+                await grant_plans(message, draft, 0)
+            elif rule and rule["enabled"]:
+                draft = await admin_drafts().begin(user_id, "ref_rule", "confirm", {
+                    "revision": revision, "enabled": False,
+                })
+                await input_preview(message, draft)
+            else:
+                await show_referrals(message)
         elif action == "admin:content":
             await message.answer("Редактор бота", reply_markup=keyboard(
                 *((label, f"admin:content:{key}") for key, label in CONTENT_LABELS.items()),
@@ -1266,21 +1471,24 @@ def build_router(
                 *choices, ADMIN_HOME,
             ))
         elif action.startswith("admin:notices:"):
-            kind = action.rsplit(":", 1)[1]
+            await show_notice(message, action.rsplit(":", 1)[1])
+        elif action.startswith(("admin:nt:", "admin:ns:")):
+            _, mode, kind, raw_revision, *target = action.split(":")
+            revision = int(raw_revision, 16)
             row = next((item for item in await Notices(store.engine).list_rules()
                         if item["kind"] == kind), None)
-            if row is None:
-                await message.answer("Настройка недоступна.")
-                return
-            state = "on" if row["enabled"] else "off"
-            template = "{plan}" if kind == "payment" else "{plan}, {expiry}"
-            await message.answer(
-                f'{LABELS[kind]}\n\n{row["body"]}\n\n'
-                f'Переменные: {template}\n'
-                f'/notice_edit {kind} {row["revision"]} {state} {row["offset_hours"]} | Текст',
-                reply_markup=keyboard(("Уведомления", "admin:notices"), ADMIN_HOME),
-                parse_mode=None,
-            )
+            if row is None or row["revision"] != revision:
+                await message.answer("Настройки изменились. Откройте уведомление заново.",
+                                     reply_markup=keyboard(("Уведомления", "admin:notices")))
+            else:
+                data = {"notice_kind": kind, "revision": revision, "enabled": row["enabled"],
+                        "notice_hours": row["offset_hours"], "notice_body": row["body"]}
+                if mode == "nt":
+                    await start_input(message, user_id, "notice", "notice_hours", data)
+                else:
+                    data["enabled"] = target[0] == "1"
+                    draft = await admin_drafts().begin(user_id, "notice", "confirm", data)
+                    await input_preview(message, draft)
         elif action == "admin:broadcasts":
             recent = await broadcasts().recent(user_id)
             buttons = [(f"{item.segment} · {item.status}", f"admin:bc:{item.id.hex}")
@@ -1376,7 +1584,7 @@ def build_router(
             _, mode, raw_draft, value = action.split(":")
             try:
                 row = await admin_drafts().read(user_id, UUID(hex=raw_draft), "select")
-                if row is None or row["kind"] != "grant":
+                if row is None or row["kind"] not in {"grant", "ref_rule"}:
                     raise DraftConflict
                 if mode == "gp":
                     await grant_plans(message, row, int(value))
@@ -1385,16 +1593,21 @@ def build_router(
                     if not 1 <= plan_id <= 2**63 - 1:
                         raise DraftConflict
                     plan = await store.plan(plan_id)
-                    if plan is None:
+                    if plan is None or (row["kind"] == "ref_rule" and not plan.published):
                         raise DraftConflict
                     data = dict(row["data"])
-                    data.update(plan_id=plan.id, plan_revision=plan.revision,
-                                default_days=plan.duration_days, grant_days=plan.duration_days)
-                    updated = await admin_drafts().advance(row, "grant_days", data)
+                    if row["kind"] == "ref_rule":
+                        data.update(plan_id=plan.id, plan_name=plan.name)
+                        step = "ref_days"
+                    else:
+                        data.update(plan_id=plan.id, plan_revision=plan.revision,
+                                    default_days=plan.duration_days, grant_days=plan.duration_days)
+                        step = "grant_days"
+                    updated = await admin_drafts().advance(row, step, data)
                     await ask_input(message, updated, f"{plan.name}\n")
             except (DraftConflict, ValueError):
-                await message.answer("Запрос устарел. Откройте карточку пользователя.",
-                                     reply_markup=keyboard(("Пользователи", "admin:users:0")))
+                await message.answer("Запрос устарел. Откройте нужный раздел заново.",
+                                     reply_markup=ADMIN_MENU)
         elif action.startswith("admin:grantok:"):
             try:
                 request = await ManualGrants(store.engine).confirm(
@@ -1484,9 +1697,16 @@ def build_router(
                     result = await admin_drafts().finish(user_id, draft_id, apply_input)
                     if isinstance(result, UUID):
                         await show_node(message, result)
+                    elif result == "promos":
+                        await show_promos(message)
+                    elif result == "referrals":
+                        await show_referrals(message)
+                    elif isinstance(result, str) and result.startswith("notice:"):
+                        await show_notice(message, result.split(":", 1)[1])
                     else:
                         await show_plan(message, result)
-                except (DraftConflict, PlanConflict, NodeConflict, ValueError):
+                except (DraftConflict, PlanConflict, NodeConflict, NoticeConflict,
+                        ReferralConflict, ValueError):
                     await message.answer(
                         "Черновик устарел или уже обработан. Откройте актуальную карточку.",
                         reply_markup=ADMIN_MENU,

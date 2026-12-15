@@ -31,6 +31,9 @@ from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.control_store import nodes, settings_events
 from tudasudavpn.fulfillment import metadata as assignment_metadata
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
+from tudasudavpn.notices import rules
+from tudasudavpn.promotions import promotions
+from tudasudavpn.referrals import referral_rule
 
 USER = 123456789012
 ADMIN = USER + 1
@@ -172,7 +175,10 @@ def test_admin_checks_every_entry_point():
             for action in ("vpn:admin:new", "vpn:admin:plan:1", "vpn:admin:apply:1:1:1",
                            "vpn:admin:pe:1:1", "vpn:admin:pr:1:1", "vpn:admin:find",
                            f"vpn:admin:gs:{uuid4().hex}:1", f"vpn:admin:ne:{uuid4().hex}:1",
-                           "vpn:admin:bnew:all", f"vpn:admin:dsave:{uuid4().hex}"):
+                           "vpn:admin:bnew:all", f"vpn:admin:dsave:{uuid4().hex}",
+                           "vpn:admin:promo_new", "vpn:admin:ps:TEST:1:0",
+                           "vpn:admin:rf:0:1", "vpn:admin:nt:reminder:1",
+                           "vpn:admin:ns:reminder:1:1"):
                 response, = await client.send(action)
                 assert response.show_alert
             for command in ("/plan_create A | 30 | 10", "/plan_edit 1 1 | A | 30 | 10"):
@@ -704,6 +710,111 @@ def test_guided_grants_and_node_settings(database_url):
                     assert await db.scalar(
                         sa.select(sa.func.count()).select_from(settings_events)
                     ) == 2
+        finally:
+            try:
+                async with engine.begin() as db:
+                    await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_guided_marketing_settings(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"guided_marketing_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        store = BotStore(isolated)
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(control_metadata.create_all)
+                await db.run_sync(metadata.create_all)
+                await db.run_sync(assignment_metadata.create_all)
+                await db.execute(rules.insert().values(
+                    kind="reminder", offset_hours=24, body="До {expiry}", enabled=False,
+                ))
+            plan = await store.create_plan(ADMIN, 71, PlanTerms("Бонус", 30, 100))
+            await store.set_plan_visibility(ADMIN, plan.id, plan.revision, True)
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store)
+
+                async def reply(value, msg):
+                    return await client.send(
+                        value, user=ADMIN, message_id=msg, reply_to=client.prompt_id,
+                    )
+
+                def save_action(preview):
+                    return preview.reply_markup.inline_keyboard[0][0].callback_data
+
+                _, menu = await client.send("vpn:admin:promos", user=ADMIN)
+                await client.send(menu.reply_markup.inline_keyboard[0][0].callback_data, user=ADMIN)
+                await reply("promo-2026", 81)
+                invalid, = await reply("100%", 82)
+                assert "Неверное" in invalid.text
+                await reply("20%", 83)
+                await reply("3", 84)
+                await reply("50", 85)
+                preview, = await reply("-", 86)
+                assert "PROMO-2026" in preview.text and "20%" in preview.text
+                save = save_action(preview)
+                async with isolated.connect() as db:
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(promotions)) == 0
+                _, menu = await client.send(save, user=ADMIN)
+                assert "PROMO-2026" in menu.text
+                await client.send(save, user=ADMIN)
+                _, preview = await client.send("vpn:admin:ps:PROMO-2026:1:0", user=ADMIN)
+                await client.send(save_action(preview), user=ADMIN)
+                _, stale = await client.send("vpn:admin:ps:PROMO-2026:1:0", user=ADMIN)
+                assert "изменился" in stale.text
+                async with isolated.connect() as db:
+                    promo = (await db.execute(sa.select(promotions))).mappings().one()
+                    assert promo["enabled"] is False and promo["revision"] == 2
+                    assert promo["discount"] == 20 and promo["bonus_days"] == 3
+                    assert promo["max_orders"] == 50
+
+                _, menu = await client.send("vpn:admin:referrals:0", user=ADMIN)
+                configure = menu.reply_markup.inline_keyboard[0][0].callback_data
+                _, plans_menu = await client.send(configure, user=ADMIN)
+                choose = plans_menu.reply_markup.inline_keyboard[0][0].callback_data
+                await client.send(choose, user=ADMIN)
+                await reply("7", 87)
+                preview, = await reply("14", 88)
+                assert "Бонус: 7 дн." in preview.text
+                save = save_action(preview)
+                await client.send(save, user=ADMIN)
+                await client.send(save, user=ADMIN)
+                async with isolated.connect() as db:
+                    row = (await db.execute(sa.select(referral_rule))).mappings().one()
+                    assert row["enabled"] and row["plan_id"] == plan.id
+                    assert row["bonus_days"] == 7 and row["hold_days"] == 14
+                _, preview = await client.send("vpn:admin:rf:1:0", user=ADMIN)
+                await client.send(save_action(preview), user=ADMIN)
+                async with isolated.connect() as db:
+                    row = (await db.execute(sa.select(referral_rule))).mappings().one()
+                    assert row["enabled"] is False and row["revision"] == 2
+                    assert row["bonus_days"] == 7
+
+                _, card = await client.send("vpn:admin:notices:reminder", user=ADMIN)
+                await client.send(card.reply_markup.inline_keyboard[0][0].callback_data, user=ADMIN)
+                invalid, = await reply("0", 89)
+                assert "Неверное" in invalid.text
+                await reply("48", 90)
+                invalid, = await reply("До {bad}", 91)
+                assert "Неверное" in invalid.text
+                preview, = await reply("Продлите до {expiry}", 92)
+                assert "48" in preview.text and "выключено" in preview.text
+                _, card = await client.send(save_action(preview), user=ADMIN)
+                toggle = card.reply_markup.inline_keyboard[1][0].callback_data
+                _, preview = await client.send(toggle, user=ADMIN)
+                await client.send(save_action(preview), user=ADMIN)
+                async with isolated.connect() as db:
+                    rule = (await db.execute(sa.select(rules))).mappings().one()
+                    assert rule["enabled"] and rule["offset_hours"] == 48
+                    assert rule["revision"] == 3 and rule["body"] == "Продлите до {expiry}"
+                    assert await db.scalar(sa.select(sa.func.count()).select_from(drafts)) == 0
         finally:
             try:
                 async with engine.begin() as db:

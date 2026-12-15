@@ -5,7 +5,7 @@ from datetime import timedelta, timezone
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from tudasudavpn.bot_store import metadata, subscriptions, users
 from tudasudavpn.manual_grants import grants
@@ -115,6 +115,18 @@ def notice_events(kind: str):
     ).where(subscriptions.c.revoked_at.is_(None), time_condition)
 
 
+def validate_notice(kind: str, revision: int, hours: int, body: str) -> str:
+    body = body.strip()
+    fields = {"{plan}"} if kind == "payment" else {"{plan}", "{expiry}"}
+    remainder = re.sub(r"\{[^{}]*\}", lambda m: "" if m[0] in fields else m[0], body)
+    if (kind not in KINDS or revision < 1 or not 0 <= hours <= MAX_OFFSET_HOURS
+            or (kind == "reminder" and hours == 0) or not 1 <= len(body) <= 1000
+            or any(c in remainder for c in "{}")
+            or any(not c.isprintable() and c != "\n" for c in body)):
+        raise ValueError("Invalid notice settings")
+    return body
+
+
 class Notices:
     def __init__(self, engine: AsyncEngine):
         self.engine = engine
@@ -125,28 +137,24 @@ class Notices:
 
     async def edit(
         self, actor: int, kind: str, revision: int, enabled: bool, hours: int, body: str,
+        *, db: AsyncConnection | None = None,
     ) -> None:
-        body = body.strip()
-        fields = {"{plan}"} if kind == "payment" else {"{plan}", "{expiry}"}
-        remainder = re.sub(r"\{[^{}]*\}", lambda m: "" if m[0] in fields else m[0], body)
-        if (kind not in KINDS or revision < 1 or not 0 <= hours <= MAX_OFFSET_HOURS
-                or (kind == "reminder" and hours == 0) or not 1 <= len(body) <= 1000
-                or any(c in remainder for c in "{}")
-                or any(not c.isprintable() and c != "\n" for c in body)):
-            raise ValueError("Invalid notice settings")
-        async with self.engine.begin() as db:
-            edited = await db.execute(rules.update().where(
-                rules.c.kind == kind, rules.c.revision == revision,
-            ).values(
-                enabled=enabled, offset_hours=hours, body=body, revision=rules.c.revision + 1,
-                updated_by=actor,
-                enabled_since=sa.case(
-                    (sa.and_(sa.literal(enabled), ~rules.c.enabled), sa.func.now()),
-                    else_=rules.c.enabled_since,
-                ),
-            ).returning(rules.c.kind))
-            if edited.scalar_one_or_none() is None:
-                raise NoticeConflict("Notice rule changed")
+        body = validate_notice(kind, revision, hours, body)
+        if db is None:
+            async with self.engine.begin() as connection:
+                return await self.edit(actor, kind, revision, enabled, hours, body, db=connection)
+        edited = await db.execute(rules.update().where(
+            rules.c.kind == kind, rules.c.revision == revision,
+        ).values(
+            enabled=enabled, offset_hours=hours, body=body, revision=rules.c.revision + 1,
+            updated_by=actor,
+            enabled_since=sa.case(
+                (sa.and_(sa.literal(enabled), ~rules.c.enabled), sa.func.now()),
+                else_=rules.c.enabled_since,
+            ),
+        ).returning(rules.c.kind))
+        if edited.scalar_one_or_none() is None:
+            raise NoticeConflict("Notice rule changed")
 
     async def enqueue(self, limit: int = 50) -> None:
         async with self.engine.begin() as db:
