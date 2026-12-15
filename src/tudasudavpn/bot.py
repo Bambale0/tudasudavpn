@@ -28,7 +28,12 @@ from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
 from tudasudavpn.config import Settings, can_admin
 from tudasudavpn.content import (
-    INSTRUCTIONS, WELCOME, Content, ContentConflict, validate_content, value_or,
+    INSTRUCTIONS,
+    WELCOME,
+    Content,
+    ContentConflict,
+    validate_content,
+    value_or,
 )
 from tudasudavpn.content import LABELS as CONTENT_LABELS
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
