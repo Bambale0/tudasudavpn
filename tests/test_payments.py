@@ -19,6 +19,7 @@ from tudasudavpn.payments import (
     YooKassa,
     orders,
     outbox,
+    refund_observations,
 )
 
 
@@ -31,8 +32,16 @@ class Gateway:
         self.test = True
         self.keys = []
         self.timeout = False
+        self.refund_id = uuid4()
+        self.refund_amount = "500.00"
+        self.refunded = "0.00"
 
     def __call__(self, request):
+        if request.url.path.endswith(f"/refunds/{self.refund_id}"):
+            return httpx.Response(200, json={
+                "id": str(self.refund_id), "payment_id": str(self.id), "status": "succeeded",
+                "amount": {"value": self.refund_amount, "currency": "RUB"},
+            })
         if request.method == "POST":
             self.keys.append(request.headers["Idempotence-Key"])
             payload = json.loads(request.content)
@@ -43,6 +52,7 @@ class Gateway:
         return httpx.Response(200, json={
             "id": str(self.id), "status": self.status, "paid": self.status == "succeeded",
             "test": self.test, "amount": {"value": self.amount, "currency": "RUB"},
+            "refunded_amount": {"value": self.refunded, "currency": "RUB"},
             "metadata": {"order_id": self.order},
             "confirmation": {"confirmation_url": "https://checkout.example.invalid"},
         })
@@ -130,6 +140,36 @@ def test_old_unknown_charge_not_recreated(setup):
         ))
     assert billing.reconcile(order_id)["status"] == "review"
     assert not gateway.keys
+
+
+def test_refund_webhook_and_poll_use_monotonic_provider_totals(setup):
+    billing, gateway, order_id, _ = setup
+    gateway.status = "succeeded"
+    billing.reconcile(order_id)
+    client = TestClient(create_app(billing))
+    payload = {"type": "notification", "event": "refund.succeeded",
+               "object": {"id": str(gateway.refund_id), "amount": {"value": "990.00"}}}
+    path = "/v1/webhooks/yookassa"
+    assert client.post(path, json=payload).status_code == 503
+    gateway.refunded = "500.00"
+    assert client.post(path, json=payload).status_code == 200
+    assert client.post(path, json=payload).status_code == 200
+    assert billing.order(order_id)["refunded_kopecks"] == 50000
+    gateway.refunded = "991.00"
+    assert client.post(path, json=payload).status_code == 503
+    gateway.refunded = "990.00"
+    with billing.engine.begin() as db:
+        db.execute(orders.update().where(orders.c.id == order_id).values(
+            next_check=sa.func.now(),
+        ))
+    assert billing.run_due() == 1
+    gateway.refunded = "500.00"
+    assert client.post(path, json=payload).status_code == 200
+    assert billing.order(order_id)["refunded_kopecks"] == 99000
+    with billing.engine.connect() as db:
+        assert db.scalars(sa.select(refund_observations.c.total_kopecks).order_by(
+            refund_observations.c.total_kopecks,
+        )).all() == [50000, 99000]
 
 
 def test_order_id_cannot_be_reused_for_another_user(setup):

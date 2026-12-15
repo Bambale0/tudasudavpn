@@ -84,12 +84,23 @@ class CustomerAdmin:
             )))
             recent = (await db.execute(sa.select(
                 orders.c.plan_name, orders.c.amount_kopecks, orders.c.status, orders.c.created_at,
+                orders.c.refunded_kopecks, outbox.c.review_reason, outbox.c.refund_reconciled_at,
+                (outbox.c.refund_node_revision.is_not(None) & sa.or_(
+                    nodes.c.id.is_(None), nodes.c.applied_revision < outbox.c.refund_node_revision,
+                )).label("refund_pending_ack"),
+            ).select_from(
+                orders.outerjoin(outbox).outerjoin(nodes, outbox.c.refund_node_id == nodes.c.id),
             ).where(orders.c.user_id == user_id).order_by(
                 orders.c.created_at.desc(), orders.c.id.desc(),
             ).limit(5))).all()
             waiting = await db.scalar(sa.select(sa.func.count()).select_from(
                 orders.join(outbox),
-            ).where(orders.c.user_id == user_id, outbox.c.processed_at.is_(None)))
+            ).where(orders.c.user_id == user_id, sa.or_(
+                sa.and_(orders.c.refunded_kopecks == 0, outbox.c.processed_at.is_(None)),
+                sa.and_(orders.c.refunded_kopecks > 0, sa.or_(
+                    outbox.c.refund_reconciled_at.is_(None), outbox.c.review_reason.is_not(None),
+                )),
+            )))
             manual = await db.scalar(sa.select(sa.func.count()).select_from(grants).where(
                 grants.c.user_id == user_id, grants.c.confirmed_at.is_not(None),
                 grants.c.processed_at.is_(None),

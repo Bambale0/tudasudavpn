@@ -27,6 +27,7 @@ orders = sa.Table(
     sa.Column("plan_name", sa.String(100), nullable=False),
     sa.Column("duration_days", sa.Integer(), nullable=False),
     sa.Column("amount_kopecks", sa.BigInteger(), nullable=False),
+    sa.Column("refunded_kopecks", sa.BigInteger(), nullable=False, server_default="0"),
     sa.Column("currency", sa.String(3), nullable=False, server_default="RUB"),
     sa.Column("status", sa.String(16), nullable=False, server_default="creating"),
     sa.Column("provider_id", sa.Uuid(), unique=True),
@@ -39,6 +40,9 @@ orders = sa.Table(
     sa.Column("paid_at", sa.DateTime(timezone=True)),
     sa.CheckConstraint("currency = 'RUB'", name="ck_order_currency"),
     sa.CheckConstraint("amount_kopecks > 0 AND duration_days > 0", name="ck_order_terms"),
+    sa.CheckConstraint(
+        "refunded_kopecks BETWEEN 0 AND amount_kopecks", name="ck_order_refunded_amount",
+    ),
     sa.CheckConstraint(
         "status IN ('creating','pending','paid','canceled','review')", name="ck_order_status",
     ),
@@ -57,6 +61,12 @@ outbox = sa.Table(
     sa.Column("review_reason", sa.String(64)),
     sa.Column("node_revision", sa.BigInteger()),
     sa.Column("target_expires_at", sa.DateTime(timezone=True)),
+    sa.Column("prior_expires_at", sa.DateTime(timezone=True)),
+    sa.Column("prior_plan_name", sa.String(100)),
+    sa.Column("target_access_revision", sa.BigInteger()),
+    sa.Column("refund_reconciled_at", sa.DateTime(timezone=True)),
+    sa.Column("refund_node_id", sa.Uuid()),
+    sa.Column("refund_node_revision", sa.BigInteger()),
     sa.CheckConstraint(
         "(node_revision IS NULL AND target_expires_at IS NULL) OR "
         "(node_revision > 0 AND target_expires_at IS NOT NULL)",
@@ -65,13 +75,21 @@ outbox = sa.Table(
 )
 sa.Index("ix_fulfillment_due", outbox.c.next_attempt, outbox.c.order_id,
          postgresql_where=outbox.c.processed_at.is_(None) & outbox.c.review_reason.is_(None))
+refund_observations = sa.Table(
+    "payment_refund_observations", metadata,
+    sa.Column("order_id", sa.ForeignKey(orders.c.id), primary_key=True),
+    sa.Column("total_kopecks", sa.BigInteger(), primary_key=True, autoincrement=False),
+    sa.Column("observed_at", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+    sa.CheckConstraint("total_kopecks > 0", name="ck_refund_observation_total"),
+)
 
 
 async def pending_fulfillment(engine: AsyncEngine, user_id: int) -> bool:
     query = sa.select(sa.exists(
         sa.select(1).select_from(orders.join(outbox)).where(
             orders.c.user_id == user_id, orders.c.status == "paid",
-            outbox.c.processed_at.is_(None),
+        orders.c.refunded_kopecks == 0, outbox.c.processed_at.is_(None),
         )
     ))
     async with engine.connect() as db:
@@ -115,6 +133,12 @@ class Payment:
     test: bool
     refunded: int
     checkout_url: str | None = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Refund:
+    payment_id: UUID
+    amount: int
 
 
 class YooKassa:
@@ -172,6 +196,19 @@ class YooKassa:
             raise PaymentError("Provider payment ID mismatch")
         return payment
 
+    def get_refund(self, refund_id: UUID) -> Refund:
+        try:
+            response = self.http.get(f"/refunds/{refund_id}")
+            response.raise_for_status()
+            raw = response.json()
+            amount = amount_from_provider(raw["amount"]["value"])
+            if (UUID(raw["id"]) != refund_id or raw["status"] != "succeeded"
+                    or raw["amount"]["currency"] != "RUB" or amount <= 0):
+                raise ValueError
+            return Refund(UUID(raw["payment_id"]), amount)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            raise PaymentError("YooKassa refund not verified") from None
+
 
 class Billing:
     def __init__(self, engine: Engine, provider: YooKassa):
@@ -227,19 +264,38 @@ class Billing:
             if row is None:
                 return
             if (payment.amount != row["amount_kopecks"] or not payment.test
-                    or row["provider_id"] not in (None, payment.id)):
+                    or row["provider_id"] not in (None, payment.id)
+                    or not 0 <= payment.refunded <= payment.amount
+                    or (payment.refunded and (payment.status != "succeeded" or not payment.paid))):
                 raise OrderConflict("Payment does not match order")
-            if row["status"] in {"paid", "canceled"}:
-                # A later pending notification must not undo a terminal state.
+            if row["status"] == "canceled":
+                return
+            if payment.refunded > row["refunded_kopecks"]:
+                db.execute(refund_observations.insert().values(
+                    order_id=row["id"], total_kopecks=payment.refunded,
+                ))
+            if row["status"] == "paid":
+                if payment.refunded > row["refunded_kopecks"]:
+                    db.execute(orders.update().where(orders.c.id == row["id"]).values(
+                        refunded_kopecks=payment.refunded,
+                    ))
+                    db.execute(outbox.update().where(outbox.c.order_id == row["id"]).values(
+                        review_reason=None,
+                        next_attempt=sa.func.now(),
+                    ))
                 return
             values = {"provider_id": payment.id}
             if payment.checkout_url:
                 values["checkout_url"] = payment.checkout_url
             if payment.status == "succeeded":
-                if not payment.paid or payment.refunded:
+                if not payment.paid:
                     values["status"] = "review"
                 else:
-                    values.update(status="paid", paid_at=sa.func.now(), checkout_url=None)
+                    values.update(
+                        status="paid", paid_at=sa.func.now(), checkout_url=None,
+                        refunded_kopecks=payment.refunded,
+                        next_check=datetime.now(timezone.utc) + timedelta(hours=1),
+                    )
                     db.execute(insert(outbox).values(
                         order_id=row["id"],
                     ).on_conflict_do_nothing(index_elements=[outbox.c.order_id]))
@@ -276,6 +332,13 @@ class Billing:
     def verify_notification(self, payment_id: UUID) -> None:
         self.apply(self.provider.get(payment_id))
 
+    def verify_refund_notification(self, refund_id: UUID) -> None:
+        refund = self.provider.get_refund(refund_id)
+        payment = self.provider.get(refund.payment_id)
+        if payment.refunded < refund.amount:
+            raise PaymentError("Payment refund total not yet verified")
+        self.apply(payment)
+
     def run_due(self, limit: int = 20) -> int:
         # Lease due work briefly, then release DB locks before network I/O.
         with self.engine.begin() as db:
@@ -294,7 +357,26 @@ class Billing:
             except Exception:
                 # SQL exceptions and upstream response bodies may expose payment data.
                 log.warning("Payment reconciliation failed for order %s", order_id)
-        return len(ids)
+        with self.engine.begin() as db:
+            paid = db.execute(sa.select(orders.c.id, orders.c.provider_id).where(
+                orders.c.status == "paid", orders.c.provider_id.is_not(None),
+                orders.c.refunded_kopecks < orders.c.amount_kopecks,
+                orders.c.next_check <= sa.func.now(),
+            ).order_by(orders.c.next_check, orders.c.id).limit(limit)
+                .with_for_update(skip_locked=True)).all()
+            if paid:
+                db.execute(orders.update().where(orders.c.id.in_([row.id for row in paid])).values(
+                    next_check=datetime.now(timezone.utc) + timedelta(hours=1),
+                ))
+        for row in paid:
+            try:
+                payment = self.provider.get(row.provider_id)
+                if payment.order_id != row.id:
+                    raise OrderConflict("Provider order ID mismatch")
+                self.apply(payment)
+            except Exception:
+                log.warning("Refund reconciliation failed for order %s", row.id)
+        return len(ids) + len(paid)
 
 
 def billing_from_env() -> Billing:

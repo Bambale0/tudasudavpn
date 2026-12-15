@@ -18,7 +18,8 @@ responses without test=true. Use only a separately configured test shop. Run the
 python -m tudasudavpn.payments. Run the webhook app with
 uvicorn tudasudavpn.payment_api:app_factory --factory behind HTTPS with request
 size/rate limits, no body logging and YooKassa source-IP verification at the
-proxy. Configure payment.succeeded, payment.canceled and payment.waiting_for_capture.
+proxy. Configure payment.succeeded, payment.canceled, payment.waiting_for_capture
+and refund.succeeded.
 The handler re-fetches the payment by ID over authenticated HTTPS; it never
 trusts the notification's payment status or amount. If verification fails,
 returns 503 so delivery can retry. Polling is an independent recovery route.
@@ -29,10 +30,15 @@ A successful verified payment atomically writes a paid order and one durable
 fulfillment item. See FULFILLMENT.md for isolated test-node activation.
 Payment worker retries the same order, not a new charge.
 
+Refunds are initiated in YooKassa. On a refund webhook the service fetches the
+refund by ID and then fetches the payment by the verified payment ID. The
+payment worker also rechecks paid orders for missed webhooks. Only authenticated
+RUB totals are recorded. The order retains its gross paid amount and each
+observed increase in the cumulative refunded amount is retained for audit.
+
 Before live sales: authenticated web checkout and identity binding, shop and
-receipt/fiscalization requirements, refund/chargeback reconciliation (including
-already-paid orders), queue consumer with idempotent entitlement provisioning,
-audited manual review, test-shop smoke and real VPN provisioning. Do not mark
+receipt/fiscalization requirements, chargeback reconciliation, a workflow for
+partial and conflicting refunds, test-shop smoke and real VPN provisioning. Do not mark
 the subscription active just because the payment is paid.
 
 References:
