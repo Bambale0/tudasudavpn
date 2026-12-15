@@ -10,13 +10,14 @@ import sqlalchemy as sa
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from tudasudavpn.bot_store import key_reissues, plans, subscriptions, users
 from tudasudavpn.bot_store import metadata as bot_metadata
-from tudasudavpn.bot_store import plans, subscriptions, users
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, metadata
 from tudasudavpn.manual_grants import grants
 from tudasudavpn.payments import Billing, Payment, orders, outbox
+from tudasudavpn.reissues import ReissueConflict, Reissues
 from tudasudavpn.trials import TrialConflict, Trials, trial_rule, trials
 
 
@@ -307,6 +308,45 @@ def test_trial_cannot_repeat_and_waits_for_real_node_ack(stage):
 
     asyncio.run(no_second_trial())
     stage.provider.get.assert_not_called()
+
+
+def test_key_reissue_preserves_expiry_and_only_releases_replacement_after_ack(stage):
+    order_id = stage.pay()
+    assert stage.worker.process(order_id) == "waiting_ack"
+    original = stage.ack().credentials[0]
+    assert stage.worker.process(order_id) == "complete"
+    initial = stage.subscription()
+
+    async def prepare():
+        engine = create_async_engine(stage.engine.url, hide_parameters=True)
+        try:
+            isolated = engine.execution_options(
+                schema_translate_map=stage.engine.get_execution_options()["schema_translate_map"],
+            )
+            service = Reissues(isolated, stage.control.cipher, stage.cipher)
+            changing, revision = await service.status(123)
+            assert changing is False and revision is not None
+            with pytest.raises(ReissueConflict):
+                await service.prepare(456, revision)
+            await service.prepare(123, revision)
+            with pytest.raises(ReissueConflict):
+                await service.prepare(123, revision)
+            assert await service.status(123) == (True, None)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(prepare())
+    with stage.engine.connect() as db:
+        job_id = db.scalar(sa.select(key_reissues.c.id))
+    assert stage.subscription()["encrypted_config"] is None
+    assert stage.worker.process_reissue(job_id) == "waiting_ack"
+    new, = stage.ack().credentials
+    assert new.secret != original.secret and new.key_id != original.key_id
+    assert new.expires_at == original.expires_at
+    assert stage.worker.process_reissue(job_id) == "complete"
+    updated = stage.subscription()
+    assert updated["expires_at"] == initial["expires_at"]
+    assert str(new.secret).encode() in stage.cipher.decrypt(bytes(updated["encrypted_config"]))
 
 
 def test_manual_grant_and_extension_share_ack_without_payments(stage):
