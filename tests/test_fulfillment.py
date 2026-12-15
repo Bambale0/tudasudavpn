@@ -228,3 +228,45 @@ def test_unconfirmed_and_blocked_manual_grants_never_provision(stage):
         ))
     assert stage.worker.process_manual(confirmed) == "review"
     assert stage.control.fetch(stage.reg.node_id, stage.reg.token) is None
+
+
+def test_capacity_is_serialized_across_concurrent_orders(stage):
+    with stage.engine.begin() as db:
+        db.execute(nodes.update().where(nodes.c.id == stage.reg.node_id).values(capacity=1))
+    first, second = stage.pay(), stage.pay(456)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(stage.worker.process, (first, second)))
+    assert sorted(results) == ["waiting_ack", "waiting_node_admission"]
+    snapshot = stage.ack()
+    assert len(snapshot.credentials) == 1
+    winner = first if results[0] == "waiting_ack" else second
+    assert stage.worker.process(winner) == "complete"
+
+
+def test_maintenance_redirects_new_assignment_and_preserves_renewal(stage):
+    first = stage.pay()
+    assert stage.worker.process(first) == "waiting_ack"
+    original = stage.ack().credentials[0]
+    assert stage.worker.process(first) == "complete"
+    spare = stage.control.register(test_fulfillment=True)
+    stage.control.fetch(spare.node_id, spare.token)
+    worker = Fulfillment(stage.billing, stage.control, stage.cipher, (
+        TestNode(stage.reg.node_id, "vless://{uuid}@first.example.invalid:443"),
+        TestNode(spare.node_id, "vless://{uuid}@second.example.invalid:443"),
+    ))
+    with stage.engine.begin() as db:
+        db.execute(nodes.update().where(nodes.c.id == stage.reg.node_id).values(
+            maintenance=True, capacity=1,
+        ))
+    second = stage.pay(456)
+    assert worker.process(second) == "waiting_ack"
+    with stage.engine.connect() as db:
+        assert db.scalar(sa.select(assignments.c.node_id).where(
+            assignments.c.user_id == 456,
+        )) == spare.node_id
+    renewal = stage.pay()
+    assert worker.process(renewal) == "waiting_ack"
+    updated = stage.ack().credentials[0]
+    assert updated.secret == original.secret
+    assert updated.expires_at == original.expires_at + 30 * 86400
+    assert worker.process(renewal) == "complete"

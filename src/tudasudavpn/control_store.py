@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from cryptography.fernet import Fernet
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, Engine
 
 from tudasudavpn.vpn import Credential
@@ -24,6 +25,12 @@ nodes = sa.Table(
     sa.Column("last_seen", sa.DateTime(timezone=True)),
     sa.Column("last_ack_at", sa.DateTime(timezone=True)),
     sa.Column("test_fulfillment", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.Column("label", sa.String(80)),
+    sa.Column("capacity", sa.Integer()),
+    sa.Column("maintenance", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.Column("admin_revision", sa.BigInteger(), nullable=False, server_default="1"),
+    sa.CheckConstraint("capacity > 0", name="ck_node_capacity"),
+    sa.CheckConstraint("admin_revision > 0", name="ck_node_admin_revision"),
     sa.CheckConstraint("desired_revision >= 0", name="ck_node_desired"),
     sa.CheckConstraint(
         "applied_revision >= 0 AND applied_revision <= desired_revision",
@@ -45,6 +52,20 @@ events = sa.Table(
               nullable=False),
 )
 sa.Index("ix_node_events_node_id", events.c.node_id)
+
+
+settings_events = sa.Table(
+    "node_settings_events", metadata,
+    sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),
+    sa.Column("node_id", sa.ForeignKey(nodes.c.id), nullable=False),
+    sa.Column("actor_id", sa.BigInteger(), nullable=False),
+    sa.Column("revision", sa.BigInteger(), nullable=False),
+    sa.Column("details", JSONB(), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+    sa.UniqueConstraint("node_id", "revision", name="uq_node_settings_revision"),
+)
+sa.Index("ix_node_settings_node", settings_events.c.node_id)
 
 
 class Unauthorized(Exception):

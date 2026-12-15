@@ -1,5 +1,6 @@
 """Durable two-phase fulfillment for the explicitly isolated test environment."""
 
+import json
 import logging
 import os
 import time
@@ -60,14 +61,57 @@ class TestNode:
 
 class Fulfillment:
     def __init__(
-        self, billing: Billing, control: ControlStore, cipher: Fernet, node: TestNode,
+        self, billing: Billing, control: ControlStore, cipher: Fernet,
+        node: TestNode | tuple[TestNode, ...],
     ):
         if billing.engine is not control.engine:
             raise ValueError("Fulfillment requires one transactional database")
         self.billing = billing
         self.control = control
         self.cipher = cipher
-        self.node = node
+        configured = (node,) if isinstance(node, TestNode) else node
+        if not 1 <= len(configured) <= 32 or len({n.node_id for n in configured}) != len(configured):
+            raise ValueError("Invalid test node pool")
+        self.pool = tuple(sorted(configured, key=lambda n: n.node_id))
+
+    @staticmethod
+    def _available(candidate, row, now):
+        return (
+            row["test_fulfillment"] and row["token_digest"] is not None
+            and row["last_seen"] is not None
+            and row["last_seen"] >= now - timedelta(seconds=candidate.freshness_seconds)
+        )
+
+    @staticmethod
+    def _admits(row, keys, now):
+        active = sum(key.expires_at > now.timestamp() for key in keys)
+        return not row["maintenance"] and (row["capacity"] is None or active < row["capacity"])
+
+    def _select_node(self, db, assignment):
+        choices = self.pool
+        if assignment is not None:
+            choices = tuple(n for n in choices if n.node_id == assignment["node_id"])
+            if not choices:
+                return None, "node_assignment_changed"
+        eligible = []
+        available = False
+        # Acquire candidate row locks in a stable order; node setting edits use the same lock.
+        for candidate in choices:
+            try:
+                row, keys = self.control.locked_snapshot(db, candidate.node_id)
+            except KeyError:
+                continue
+            now = db.scalar(sa.select(sa.func.clock_timestamp()))
+            if not self._available(candidate, row, now):
+                continue
+            available = True
+            if assignment is not None or self._admits(row, keys, now):
+                occupied = sum(key.expires_at > now.timestamp() for key in keys)
+                eligible.append((occupied, candidate, row, keys, now))
+        if not eligible:
+            return None, "waiting_node_admission" if available else "waiting_test_node"
+        _, candidate, row, keys, now = min(eligible, key=lambda item: item[0])
+        return (candidate, row, keys, now), None
 
     def _review(self, db, order_id: UUID, reason: str) -> str:
         db.execute(outbox.update().where(outbox.c.order_id == order_id).values(
@@ -181,16 +225,11 @@ class Fulfillment:
         ).with_for_update()).mappings().one_or_none()
         if previous is not None and (assignment is None or previous["revoked_at"] is not None):
             return review("existing_subscription_requires_review")
-        if assignment is not None and assignment["node_id"] != self.node.node_id:
-            return review("node_assignment_changed")
-
-        node, keys = self.control.locked_snapshot(db, self.node.node_id)
-        if not node["test_fulfillment"] or node["token_digest"] is None:
-            return "waiting_test_node"
-        now = db.scalar(sa.select(sa.func.clock_timestamp()))
-        fresh_since = now - timedelta(seconds=self.node.freshness_seconds)
-        if node["last_seen"] is None or node["last_seen"] < fresh_since:
-            return "waiting_test_node"
+        selected, reason = self._select_node(db, assignment)
+        if selected is None:
+            return review(reason) if reason == "node_assignment_changed" else reason
+        candidate, node, keys, now = selected
+        fresh_since = now - timedelta(seconds=candidate.freshness_seconds)
         current = None
         if assignment is not None:
             current = next((c for c in keys if c.key_id == assignment["key_id"]), None)
@@ -231,6 +270,11 @@ class Fulfillment:
                 return review("subscription_key_mismatch")
         elif assignment is not None:
             return review("assignment_without_subscription")
+        # Expired subscriptions also consume a fresh slot when renewed.
+        if (current is None or current.expires_at <= now.timestamp()) and not self._admits(
+            node, keys, now,
+        ):
+            return "waiting_node_admission"
         try:
             base = max(now, previous["expires_at"]) if previous is not None else now
             expiry = datetime.fromtimestamp(
@@ -241,14 +285,14 @@ class Fulfillment:
         if current is None:
             credential = Credential(uuid4(), uuid4(), int(expiry.timestamp()))
             db.execute(assignments.insert().values(
-                user_id=user_id, node_id=self.node.node_id, key_id=credential.key_id,
-                encrypted_config=self.cipher.encrypt(self.node.config(credential.secret)),
+                user_id=user_id, node_id=candidate.node_id, key_id=credential.key_id,
+                encrypted_config=self.cipher.encrypt(candidate.config(credential.secret)),
             ))
         else:
             credential = Credential(current.key_id, current.secret, int(expiry.timestamp()))
         target = tuple(c for c in keys if c.key_id != credential.key_id) + (credential,)
         revision = self.control.publish_in_transaction(
-            db, self.node.node_id, node["desired_revision"], target,
+            db, candidate.node_id, node["desired_revision"], target,
         )
         db.execute(users.update().where(users.c.id == user_id).values(
             access_revision=users.c.access_revision + 1,
@@ -290,10 +334,18 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     if os.environ.get("VPN_TEST_FULFILLMENT_ENABLED") != "1":
         raise RuntimeError("Test fulfillment disabled")
-    node = TestNode(
-        UUID(os.environ["VPN_TEST_NODE_ID"]), os.environ["VPN_TEST_CONFIG_TEMPLATE"],
-        int(os.environ.get("VPN_NODE_FRESHNESS_SECONDS", "120")),
-    )
+    freshness = int(os.environ.get("VPN_NODE_FRESHNESS_SECONDS", "120"))
+    configured = os.environ.get("VPN_TEST_NODES_JSON", "").strip()
+    if configured:
+        templates = json.loads(configured)
+        if not isinstance(templates, dict):
+            raise ValueError("Invalid test node pool")
+        node = tuple(TestNode(UUID(key), value, freshness) for key, value in templates.items())
+    else:
+        node = TestNode(
+            UUID(os.environ["VPN_TEST_NODE_ID"]), os.environ["VPN_TEST_CONFIG_TEMPLATE"],
+            freshness,
+        )
     interval = int(os.environ.get("FULFILLMENT_POLL_SECONDS", "15"))
     if not 1 <= interval <= 3600:
         raise ValueError("Invalid fulfillment polling interval")
