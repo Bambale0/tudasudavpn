@@ -35,6 +35,12 @@ jobs:
       - run: ruff check .
       - run: alembic upgrade head
       - run: alembic check
+      - name: Restore and upgrade synthetic legacy PostgreSQL archive
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: bash ops/ci/release_restore.sh
+      - name: Verify bounded fulfillment contention
+        run: pytest -q -s tests/test_fulfillment.py::test_concurrent_release_capacity
       - name: Install verified Xray test binary
         shell: bash
         run: |

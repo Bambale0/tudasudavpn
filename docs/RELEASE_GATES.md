@@ -1,0 +1,62 @@
+# Release gates
+
+Technical release and commercial activation are separate. No live payment
+credentials, provider traffic or sales activation are part of CI. Do not
+change shared or unidentified hosts. A green run is necessary but does not
+prove the deployed Telegram bot, Xray REALITY or physical device flows.
+
+## Automated release evidence
+
+- Ruff, complete pytest suite, PostgreSQL migration from an empty DB and
+  Alembic metadata consistency.
+- A separate synthetic PostgreSQL database at revision 0018 is seeded with
+  representative historical accounts, payment/fulfillment/refund records and
+  administrative revoke history, dumped, SHA-256 verified, restored into a
+  separate database, migrated to head and checked. Confirm the original DB
+  stays at revision 0018. This does not substitute for the actual staging copy.
+- A bounded synthetic contention test runs 64 paid requests over eight
+  workers against a 32-key node capacity, then concurrently finalizes and
+  replays the admitted requests. Assert exactly 32 unique keys, assignments,
+  subscriptions and completed jobs. The CI log measures preparation and
+  finalization time on the runner; this is neither VPN bandwidth nor a
+  production SLA.
+- Pinned Xray artifact integrity and loopback connectivity test.
+- Regression tests for tenant/administrator isolation, webhook verification,
+  duplicate jobs, stale callbacks, revoke fences and safe manual regrant.
+
+## Staging gate (operator records evidence, not merely a checkmark)
+
+1. Identify the authorized staging host and its current release SHA, DB
+   revision, services, configuration permissions and payment-disabled state.
+2. Take a verified encrypted/protected DB archive and configuration backup;
+   restore the archive into a separate scratch DB, migrate it to the exact
+   candidate SHA and run the test suite there. Verify original entitlements,
+   ledger totals, node mappings and audit records. Never use live credentials
+   in tests; do not let the scratch database connect to real services.
+3. Stop all staging writers before schema migration, preserving the Xray
+   data plane and local node state. Verify process versions, migrate once,
+   start matching new control API/worker/bot/agent code with payment disabled.
+4. Verify health, service journals, desired/applied revisions, freshness,
+   metrics, backup and restore, and that no live-payment workers were started.
+5. On isolated test accounts, manually grant, connect using REALITY, renew,
+   reissue, check that the previous key cannot make new connections, revoke,
+   wait for ACK and check new connections fail. Repeat explicit manual
+   regrant. Check device guides and navigation with a real Telegram client.
+   Use actual representative iOS/Android/desktop and compatible routers;
+   document DNS/IPv6 behavior, restart and reconnect.
+6. If any gate fails, stop new writes, preserve logs and the current data,
+   return to the last verified compatible release. Migration 0027 is
+   intentionally not downgradeable; restore a backup only if no intervening
+   business records would be lost, otherwise reconcile/fix forward.
+7. Document measured limits, on-call ownership, alerting, off-host backups
+   and remaining known issues. No commercial launch while any P0 gate fails.
+
+## Commercial activation (separately authorized)
+
+A real authorized YooKassa test shop and public HTTPS return/OAuth origin,
+test payment/refund/reconciliation smoke, receipt/fiscalization and policy
+review, operational review of partial refunds/disputes and referral clawback,
+and production credential/configuration review remain gates. The current
+adapter deliberately accepts only test payments. A live adapter is a separate
+reviewed change, not an environment-variable shortcut. In-Telegram digital
+sales must follow the Telegram Stars requirement. No live sales before approval.
