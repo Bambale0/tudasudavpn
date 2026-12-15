@@ -67,3 +67,18 @@ payment/refund, grant, trial and key reissue records, with correlation IDs and
 customer navigation. The queue is read-only and intentionally does not retry,
 refund, dismiss or modify financial state. Reconciliation remains an explicit
 operator procedure; no raw provider response, checkout URL or key is shown.
+
+The private admin **Очереди и задержки** screen and the read-only CLI
+`python -m tudasudavpn.operations` (DATABASE_URL from the protected service
+environment) provide the same aggregate snapshot. Nine fixed queue categories
+report unresolved rows, due attempts, prepared/sending rows and oldest age.
+Refund age starts at the latest observed refund amount, and a published refund
+node revision is reported separately until acknowledged. Counts are database
+state, not worker heartbeats: a due row may be delayed by provider backoff,
+capacity, a disabled worker or an unavailable node. The broadcast count is
+recipients in queued campaigns; it excludes draft and terminal campaigns.
+No automatic resends, retry or alert thresholds are enabled. Operators should
+compare queue age over time with service journals and node health, and use
+**На проверке** for explicit review records. Periodic historical payment
+reconciliation and future notification events are not included. No raw
+customer, credential, message, or payment payload appears in the CLI output.

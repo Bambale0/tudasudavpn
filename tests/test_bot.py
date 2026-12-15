@@ -26,7 +26,7 @@ from tudasudavpn.bot_store import (
     subscriptions,
     users,
 )
-from tudasudavpn.broadcasts import campaigns
+from tudasudavpn.broadcasts import campaigns, recipients
 from tudasudavpn.config import Settings
 from tudasudavpn.content import Content, content_items
 from tudasudavpn.control_store import metadata as control_metadata
@@ -35,8 +35,9 @@ from tudasudavpn.device_guides import DEVICE_GUIDES, GUIDES, ROUTER_GUIDES
 from tudasudavpn.finance import expenses
 from tudasudavpn.fulfillment import metadata as assignment_metadata
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
-from tudasudavpn.notices import rules
-from tudasudavpn.payments import orders, outbox
+from tudasudavpn.notices import jobs, rules
+from tudasudavpn.operations import QUEUE_LABELS, Operations
+from tudasudavpn.payments import orders, outbox, refund_observations
 from tudasudavpn.promotions import promotions
 from tudasudavpn.referrals import referral_rule
 from tudasudavpn.support import Support, messages, tickets
@@ -125,7 +126,7 @@ def test_admin_checks_every_entry_point():
             assert (await client.send("/admin"))[0].text == "Доступ запрещён."
             assert await client.send("/admin", user=ADMIN, chat_type="group", chat_id=-1) == []
             for action in ("vpn:admin", "vpn:admin:overview", "vpn:admin:catalog:0",
-                           "vpn:admin:reviews:0",
+                           "vpn:admin:reviews:0", "vpn:admin:queues",
                            "vpn:admin:notices", "vpn:admin:notices:reminder", "vpn:admin:trial"):
                 for context in (
                     {},
@@ -1195,6 +1196,136 @@ def test_operator_review_queue_is_private_read_only_and_paginated(database_url):
                         outbox.c.order_id == other_id,
                     ))
                     assert reason == "customer_access_epoch_changed"
+        finally:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_operator_queue_snapshot_counts_only_unresolved_work(database_url):
+    async def scenario():
+        engine = create_async_engine(database_url, hide_parameters=True)
+        schema = f"queues_{uuid4().hex}"
+        isolated = engine.execution_options(schema_translate_map={None: schema})
+        store = BotStore(isolated)
+        service = Operations(isolated)
+        try:
+            async with engine.begin() as db:
+                await db.execute(sa.schema.CreateSchema(schema))
+            async with isolated.begin() as db:
+                await db.run_sync(control_metadata.create_all)
+                await db.run_sync(metadata.create_all)
+                await db.run_sync(assignment_metadata.create_all)
+            empty = await service.queues()
+            assert [row.kind for row in empty] == list(QUEUE_LABELS)
+            assert all(row.waiting == row.due == row.prepared == 0 for row in empty)
+            assert all(row.oldest_seconds is None for row in empty)
+            await store.register(USER)
+            await store.register(SECOND_USER)
+            plan = await store.create_plan(ADMIN, 91, PlanTerms("Example", 30, 100))
+            async with isolated.begin() as db:
+                now = await db.scalar(sa.select(sa.func.now()))
+                past, future = now - timedelta(minutes=10), now + timedelta(hours=1)
+                order_ids = {}
+                for key, status, refunded, due in (
+                    ("pending", "pending", 0, past),
+                    ("creating", "creating", 0, future),
+                    ("review", "review", 0, past),
+                    ("canceled", "canceled", 0, past),
+                    ("paid", "paid", 0, past),
+                    ("prepared", "paid", 0, future),
+                    ("done", "paid", 0, past),
+                    ("review_job", "paid", 0, past),
+                    ("refund", "paid", 100, past),
+                    ("refund_ack", "paid", 1000, past),
+                ):
+                    order_ids[key] = uuid4()
+                    await db.execute(orders.insert().values(
+                        id=order_ids[key], user_id=USER, plan_id=plan.id,
+                        plan_revision=1, plan_name="Example", duration_days=30,
+                        amount_kopecks=1000, return_url="https://private.invalid",
+                        status=status, refunded_kopecks=refunded, next_check=due,
+                        created_at=past, paid_at=past if status == "paid" else None,
+                    ))
+                for key, values in (
+                    ("paid", {"next_attempt": past}),
+                    ("prepared", {"next_attempt": future, "node_revision": 1,
+                                  "target_expires_at": future}),
+                    ("done", {"processed_at": past}),
+                    ("review_job", {"review_reason": "payment_not_verified"}),
+                    ("refund", {"next_attempt": past}),
+                    ("refund_ack", {"refund_reconciled_at": past, "refund_node_id": uuid4(),
+                                    "refund_node_revision": 2}),
+                ):
+                    await db.execute(outbox.insert().values(
+                        order_id=order_ids[key], created_at=past, **values,
+                    ))
+                await db.execute(refund_observations.insert().values(
+                    order_id=order_ids["refund"], total_kopecks=100,
+                    observed_at=now - timedelta(minutes=2),
+                ))
+                for state in ("draft", "active", "canceled", "done", "review"):
+                    await db.execute(grants.insert().values(
+                        id=uuid4(), request_key=uuid4().hex, actor_id=ADMIN,
+                        user_id=USER, access_revision=1, plan_id=plan.id, plan_revision=1,
+                        plan_name="Example", duration_days=30, created_at=past,
+                        confirmed_at=None if state in {"draft", "canceled"} else past,
+                        canceled_at=past if state == "canceled" else None,
+                        processed_at=past if state == "done" else None,
+                        review_reason="customer_access_changed" if state == "review" else None,
+                        next_attempt=future,
+                    ))
+                await db.execute(trials.insert().values(
+                    user_id=USER, plan_id=plan.id, plan_name="Example", duration_days=1,
+                    access_revision=1, created_at=past, next_attempt=past,
+                ))
+                await db.execute(key_reissues.insert().values(
+                    user_id=SECOND_USER, key_id=uuid4(), node_id=uuid4(),
+                    node_revision=1, access_revision=1, created_at=past, next_attempt=past,
+                ))
+                await db.execute(rules.insert().values(
+                    kind="support_reply", offset_hours=0, body="Reply",
+                ))
+                for state in ("pending", "sending", "sent", "unknown"):
+                    await db.execute(jobs.insert().values(
+                        kind="support_reply", event_key=state, user_id=USER, plan_name="",
+                        created_at=past, next_attempt=past, status=state,
+                    ))
+                for state in ("queued", "draft", "canceled", "complete"):
+                    campaign_id = uuid4()
+                    await db.execute(campaigns.insert().values(
+                        id=campaign_id, request_key=uuid4().hex, actor_id=ADMIN,
+                        segment="all", body="PRIVATE BODY", status=state,
+                        created_at=past, confirmed_at=past,
+                    ))
+                    await db.execute(recipients.insert(), [
+                        {"campaign_id": campaign_id, "user_id": USER,
+                         "status": "pending", "next_attempt": future},
+                        {"campaign_id": campaign_id, "user_id": SECOND_USER,
+                         "status": "sending", "next_attempt": past},
+                    ])
+            rows = {row.kind: row for row in await service.queues()}
+            assert {kind: (r.waiting, r.due, r.prepared) for kind, r in rows.items()} == {
+                "payment": (2, 1, 0), "paid": (2, 1, 1), "refund": (1, 1, 0),
+                "refund_ack": (1, 0, 1), "grant": (1, 0, 0), "trial": (1, 1, 0),
+                "reissue": (1, 1, 1), "notice": (2, 1, 1), "broadcast": (2, 0, 1),
+            }
+            assert 119 <= rows["refund"].oldest_seconds <= 130
+            assert 599 <= rows["paid"].oldest_seconds <= 610
+            async with Bot("12345:synthetic") as bot:
+                client = telegram(bot, store)
+                denied, = await client.send("vpn:admin:queues", user=USER)
+                assert denied.show_alert
+                _, response = await client.send("vpn:admin:queues", user=ADMIN)
+                assert "Оплаченная выдача: 2" in response.text
+                assert "Обработка возврата: 1" in response.text
+                assert "PRIVATE BODY" not in response.text and "private.invalid" not in response.text
+                await client.send("vpn:admin:queues", user=ADMIN)
+            async with isolated.connect() as db:
+                assert await db.scalar(sa.select(sa.func.count()).select_from(orders)) == 10
+                assert await db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 6
         finally:
             async with engine.begin() as db:
                 await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
