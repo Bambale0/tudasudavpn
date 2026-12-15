@@ -293,9 +293,18 @@ def build_router(
             amount = order.amount_kopecks
             statuses = {"paid": "оплачен", "pending": "ожидает оплаты",
                         "creating": "создаётся", "canceled": "отменён", "review": "проверка"}
+            status = statuses.get(order.status, order.status)
+            if order.refunded_kopecks:
+                refund = order.refunded_kopecks
+                status = f"возвращено {refund // 100}.{refund % 100:02d} ₽"
+                if order.review_reason:
+                    status += " · требуется проверка"
+                elif order.refund_pending_ack:
+                    status += " · ждём подтверждения VPN-сервера"
+                elif order.refund_reconciled_at is None:
+                    status += " · доступ проверяется"
             lines.append(
-                f"{order.plan_name} · {amount // 100}.{amount % 100:02d} ₽ · "
-                f"{statuses.get(order.status, order.status)}"
+                f"{order.plan_name} · {amount // 100}.{amount % 100:02d} ₽ · {status}"
             )
         if not card.recent_orders:
             lines.append("Нет заказов.")

@@ -35,9 +35,16 @@ review_reason require operator intervention. Existing unmanaged or revoked
 subscriptions are never overwritten by the worker. A missing/modified assigned
 key also requires review. No automatic refund, dispute reconciliation, manual
 review UI or live node enrollment is introduced here.
-If payment is refunded between preparation and ACK, the job is held for review;
-automatic revocation/restitution of a prepared key or already-issued subscription
-is not yet implemented. Test-node isolation is mandatory until these gaps close.
+Verified refunds stop pending fulfillment. A full refund of the current
+traceable purchase removes its issued or prepared credential, or restores the
+previous expiry when the purchase was a renewal. The desired VPN state and the
+subscription are updated in one database transaction. A partial refund during
+preparation rolls back the prepared grant and remains in operator review. A
+partial refund after activation and any older or conflicting refund require
+operator review to preserve newer access. Jobs created before the refund
+migration lack the previous access snapshot and also require review. The Telegram
+admin card shows the refunded amount, whether review is needed and when the
+node still needs to acknowledge the updated desired state.
 
 ACK is evidence of the node's last confirmed reconciliation, not proof of
 current client connectivity or immediate termination of existing sessions.

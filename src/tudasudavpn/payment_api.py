@@ -26,10 +26,13 @@ def create_app(billing: Billing) -> FastAPI:
         if payload.type != "notification":
             raise HTTPException(400, "Invalid notification")
         if payload.event not in {"payment.succeeded", "payment.canceled",
-                                 "payment.waiting_for_capture"}:
+                                 "payment.waiting_for_capture", "refund.succeeded"}:
             return Response(status_code=200)
         try:
-            billing.verify_notification(payload.object.id)
+            if payload.event == "refund.succeeded":
+                billing.verify_refund_notification(payload.object.id)
+            else:
+                billing.verify_notification(payload.object.id)
         except PaymentError:
             raise HTTPException(503, "Payment verification unavailable") from None
         return Response(status_code=200)

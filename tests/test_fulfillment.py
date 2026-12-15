@@ -55,6 +55,12 @@ class Stage:
                 outbox.c.order_id == order_id,
             )).mappings().one()
 
+    def refund(self, order_id, amount=100000):
+        provider_id = self.billing.order(order_id)["provider_id"]
+        payment = replace(self.payments[provider_id], refunded=amount)
+        self.payments[provider_id] = payment
+        self.billing.apply(payment)
+
     def subscription(self, user_id=123):
         with self.engine.connect() as db:
             return db.execute(sa.select(subscriptions).where(
@@ -141,14 +147,66 @@ def test_no_issue_for_unapproved_node(stage):
         assert db.scalar(sa.select(sa.func.count()).select_from(assignments)) == 0
 
 
-def test_refunded_before_grant_requires_review(stage):
+def test_refunded_before_grant_is_canceled_without_publishing_access(stage):
     order = stage.pay()
     provider_id = stage.billing.order(order)["provider_id"]
     stage.payments[provider_id] = replace(stage.payments[provider_id], refunded=100000)
-    assert stage.worker.process(order) == "review"
-    assert stage.job(order)["review_reason"] == "payment_not_verified"
+    assert stage.worker.process(order) == "refund_reconciled"
+    assert stage.job(order)["refund_reconciled_at"] is not None
     assert stage.subscription() is None
     assert stage.control.fetch(stage.reg.node_id, stage.reg.token) is None
+
+
+@pytest.mark.parametrize("finalized", [False, True])
+def test_refund_first_order_removes_only_its_key_and_allows_repurchase(stage, finalized):
+    order, other = stage.pay(), stage.pay(456)
+    assert stage.worker.process(order) == "waiting_ack"
+    if finalized:
+        stage.ack()
+        assert stage.worker.process(order) == "complete"
+    assert stage.worker.process(other) == "waiting_ack"
+    previous = stage.ack()
+    stage.refund(order)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: stage.worker.process_refund(order), range(2)))
+    assert results == ["refund_reconciled", "refund_reconciled"]
+    snapshot = stage.ack()
+    assert snapshot.revision == previous.revision + 1
+    assert len(snapshot.credentials) == 1
+    assert stage.subscription() is None
+    assert stage.job(order)["refund_node_revision"] == snapshot.revision
+    assert stage.worker.process(other) == "complete"
+    assert stage.worker.process(stage.pay()) == "waiting_ack"
+
+
+def test_full_renewal_refund_restores_earlier_access_after_partial_review(stage):
+    original, renewal = stage.pay(), stage.pay()
+    assert stage.worker.process(original) == "waiting_ack"
+    before = stage.ack().credentials[0]
+    assert stage.worker.process(original) == "complete"
+    original_subscription = stage.subscription()
+    assert stage.worker.process(renewal) == "waiting_ack"
+    stage.ack()
+    assert stage.worker.process(renewal) == "complete"
+    stage.refund(renewal, 1000)
+    assert stage.worker.process_refund(renewal) == "review"
+    assert stage.job(renewal)["review_reason"] == "partial_refund"
+    stage.refund(renewal)
+    assert stage.worker.run_due() == 1
+    assert stage.ack().credentials == (before,)
+    assert stage.subscription() == original_subscription
+
+
+def test_refund_older_order_preserves_newer_access_for_review(stage):
+    order, later = stage.pay(), stage.pay()
+    for paid in (order, later):
+        assert stage.worker.process(paid) == "waiting_ack"
+        snapshot = stage.ack()
+        assert stage.worker.process(paid) == "complete"
+    stage.refund(order)
+    assert stage.worker.process_refund(order) == "review"
+    assert stage.job(order)["review_reason"] == "refund_access_requires_review"
+    assert stage.control.fetch(stage.reg.node_id, stage.reg.token) == snapshot
 
 
 def test_newer_snapshot_without_ack_does_not_activate(stage):

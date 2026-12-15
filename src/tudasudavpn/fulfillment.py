@@ -131,11 +131,16 @@ class Fulfillment:
             )).mappings().one_or_none()
         if job is None:
             return "waiting_payment"
+        if order["refunded_kopecks"]:
+            return self.process_refund(order_id)
         if job["processed_at"] is not None:
             return "complete"
         if job["review_reason"] is not None:
             return "review"
         payment = self.billing.provider.get(order["provider_id"])
+        if payment.refunded and payment.order_id == order_id:
+            self.billing.apply(payment)
+            return self.process_refund(order_id)
         valid = (
             payment.id == order["provider_id"] and payment.order_id == order_id
             and payment.amount == order["amount_kopecks"] and payment.test
@@ -150,6 +155,8 @@ class Fulfillment:
             job = db.execute(sa.select(outbox).where(
                 outbox.c.order_id == order_id,
             ).with_for_update()).mappings().one()
+            if row["refunded_kopecks"]:
+                return "waiting_refund"
             if job["processed_at"] is not None:
                 return "complete"
             if job["review_reason"] is not None:
@@ -166,6 +173,7 @@ class Fulfillment:
                 sa.select(1).select_from(orders.join(outbox)).where(
                     orders.c.user_id == user_id, outbox.c.order_id != order_id,
                     outbox.c.node_revision.is_not(None), outbox.c.processed_at.is_(None),
+                    outbox.c.refund_reconciled_at.is_(None),
                 )
             )))
             if other_pending:
@@ -177,6 +185,83 @@ class Fulfillment:
             )))):
                 return "waiting_previous_order"
             return self._advance(db, row, job, outbox, outbox.c.order_id, order_id)
+
+    def process_refund(self, order_id: UUID) -> str:
+        with self.billing.engine.begin() as db:
+            order = db.execute(sa.select(orders).where(
+                orders.c.id == order_id,
+            ).with_for_update()).mappings().one_or_none()
+            if order is None or order["status"] != "paid" or not order["refunded_kopecks"]:
+                return "waiting_refund"
+            job = db.execute(sa.select(outbox).where(
+                outbox.c.order_id == order_id,
+            ).with_for_update()).mappings().one()
+            if job["refund_reconciled_at"] is not None:
+                return "refund_reconciled"
+            partial = order["refunded_kopecks"] < order["amount_kopecks"]
+            if partial and (job["node_revision"] is None or job["processed_at"] is not None):
+                return self._review(db, order_id, "partial_refund")
+            changes = {"refund_reconciled_at": sa.func.now(),
+                       "review_reason": "partial_refund" if partial else None}
+            if job["node_revision"] is not None:
+                result = self._revert_refunded_access(db, order, job)
+                if result is None:
+                    return self._review(db, order_id, "refund_access_requires_review")
+                changes.update(refund_node_id=result[0], refund_node_revision=result[1])
+            db.execute(outbox.update().where(outbox.c.order_id == order_id).values(**changes))
+            return "refund_reconciled"
+
+    def _revert_refunded_access(self, db, order, job):
+        user_id = order["user_id"]
+        revision = db.scalar(sa.select(users.c.access_revision).where(
+            users.c.id == user_id,
+        ).with_for_update())
+        if revision != job["target_access_revision"]:
+            return None
+        subscription = db.execute(sa.select(subscriptions).where(
+            subscriptions.c.user_id == user_id,
+        ).with_for_update()).mappings().one_or_none()
+        expected = job["target_expires_at"] if job["processed_at"] else job["prior_expires_at"]
+        if (subscription is None) != (expected is None):
+            return None
+        if subscription is not None and (
+            subscription["revoked_at"] is not None or subscription["expires_at"] != expected
+        ):
+            return None
+        assignment = db.execute(sa.select(assignments).where(
+            assignments.c.user_id == user_id,
+        )).mappings().one_or_none()
+        if assignment is None:
+            return None
+        node_id = assignment["node_id"]
+        node, keys = self.control.locked_snapshot(db, node_id)
+        if not node["test_fulfillment"] or node_id not in {item.node_id for item in self.pool}:
+            return None
+        current = next((key for key in keys if key.key_id == assignment["key_id"]), None)
+        if current is None or current.expires_at != int(job["target_expires_at"].timestamp()):
+            return None
+        config = self.cipher.decrypt(bytes(assignment["encrypted_config"]))
+        if urlsplit(config.decode("ascii")).username != str(current.secret):
+            return None
+        target = tuple(key for key in keys if key.key_id != current.key_id)
+        if job["prior_expires_at"] is not None:
+            target += (Credential(
+                current.key_id, current.secret, int(job["prior_expires_at"].timestamp()),
+            ),)
+        new_revision = self.control.publish_in_transaction(
+            db, node_id, node["desired_revision"], target,
+        )
+        if job["prior_expires_at"] is None:
+            db.execute(assignments.delete().where(assignments.c.user_id == user_id))
+            db.execute(subscriptions.delete().where(subscriptions.c.user_id == user_id))
+        elif job["processed_at"] is not None:
+            db.execute(subscriptions.update().where(subscriptions.c.user_id == user_id).values(
+                expires_at=job["prior_expires_at"], plan_name=job["prior_plan_name"],
+            ))
+        db.execute(users.update().where(users.c.id == user_id).values(
+            access_revision=users.c.access_revision + 1,
+        ))
+        return node_id, new_revision
 
     def process_manual(self, grant_id: UUID) -> str:
         with self.billing.engine.begin() as db:
@@ -203,6 +288,7 @@ class Fulfillment:
             if db.scalar(sa.select(sa.exists(sa.select(1).select_from(orders.join(outbox)).where(
                 orders.c.user_id == user_id, outbox.c.node_revision.is_not(None),
                 outbox.c.processed_at.is_(None),
+                outbox.c.refund_reconciled_at.is_(None),
             )))):
                 return "waiting_previous_order"
             expected = job["access_revision"] + (1 if job["node_revision"] is not None else 0)
@@ -258,12 +344,13 @@ class Fulfillment:
                 "encrypted_config": assignment["encrypted_config"],
             })
             db.execute(statement)
-            db.execute(users.update().where(users.c.id == user_id).values(
+            access_revision = db.execute(users.update().where(users.c.id == user_id).values(
                 access_revision=users.c.access_revision + 1,
-            ))
-            db.execute(job_table.update().where(job_key == job_id).values(
-                processed_at=sa.func.now(),
-            ))
+            ).returning(users.c.access_revision)).scalar_one()
+            completion = {"processed_at": sa.func.now()}
+            if job_table is outbox:
+                completion["target_access_revision"] = access_revision
+            db.execute(job_table.update().where(job_key == job_id).values(**completion))
             return "complete"
 
         if previous is not None:
@@ -295,26 +382,37 @@ class Fulfillment:
         revision = self.control.publish_in_transaction(
             db, candidate.node_id, node["desired_revision"], target,
         )
-        db.execute(users.update().where(users.c.id == user_id).values(
+        access_revision = db.execute(users.update().where(users.c.id == user_id).values(
             access_revision=users.c.access_revision + 1,
-        ))
-        db.execute(job_table.update().where(job_key == job_id).values(
-            node_revision=revision, target_expires_at=expiry,
-        ))
+        ).returning(users.c.access_revision)).scalar_one()
+        preparation = {"node_revision": revision, "target_expires_at": expiry}
+        if job_table is outbox:
+            preparation.update(
+                target_access_revision=access_revision,
+                prior_expires_at=previous["expires_at"] if previous is not None else None,
+                prior_plan_name=previous["plan_name"] if previous is not None else None,
+            )
+        db.execute(job_table.update().where(job_key == job_id).values(**preparation))
         return "waiting_ack"
 
     def run_due(self, *, limit: int = 20, retry_seconds: int = 60) -> int:
-        paid = self._run_due(outbox, outbox.c.order_id, self.process, limit, retry_seconds)
+        refunded = sa.exists(sa.select(1).where(
+            orders.c.id == outbox.c.order_id, orders.c.refunded_kopecks > 0,
+        ))
+        refunds = self._run_due(outbox, outbox.c.order_id, self.process_refund, limit,
+                                retry_seconds, refunded, outbox.c.refund_reconciled_at.is_(None))
+        paid = self._run_due(outbox, outbox.c.order_id, self.process, limit, retry_seconds,
+                             ~refunded, outbox.c.processed_at.is_(None))
         manual = self._run_due(grants, grants.c.id, self.process_manual, limit, retry_seconds,
-                               grants.c.confirmed_at.is_not(None))
-        return paid + manual
+                               grants.c.confirmed_at.is_not(None), grants.c.processed_at.is_(None))
+        return paid + manual + refunds
 
     def _run_due(self, table, key, process, limit, retry_seconds, *conditions) -> int:
         if not 1 <= limit <= 100 or not 1 <= retry_seconds <= 3600:
             raise ValueError("Invalid fulfillment worker limits")
         with self.billing.engine.begin() as db:
             ids = db.execute(sa.select(key).where(
-                table.c.processed_at.is_(None), table.c.review_reason.is_(None),
+                table.c.review_reason.is_(None),
                 table.c.next_attempt <= sa.func.now(), *conditions,
             ).order_by(table.c.next_attempt, key).limit(limit)
                 .with_for_update(skip_locked=True)).scalars().all()
