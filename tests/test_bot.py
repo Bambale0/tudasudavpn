@@ -138,25 +138,24 @@ def test_staging_checkout_buttons_are_private_and_retry_the_same_order():
         billing.reconcile.side_effect = [PaymentError(), order, order]
         async with Bot("12345:synthetic") as bot:
             client = telegram(bot, store, test_billing=billing)
-            _, public = await client.send("vpn:catalog:0")
-            assert public.reply_markup.inline_keyboard[0][0].callback_data == "vpn:home"
-            _, catalog = await client.send("vpn:catalog:0", user=ADMIN)
+            _, catalog = await client.send("vpn:catalog:0")
             pay = catalog.reply_markup.inline_keyboard[0][0].callback_data
             assert pay == "vpn:test_pay:6:2"
-            denied, = await client.send(pay)
-            assert denied.show_alert
             denied, = await client.send(pay, user=ADMIN, chat_type="group", chat_id=-1)
             assert denied.show_alert
+            denied, = await client.send(pay, chat_id=SECOND_USER)
+            assert denied.show_alert
             billing.create_order.assert_not_called()
-            responses = await client.send(pay, user=ADMIN, message_id=10)
+            responses = await client.send(pay, message_id=10)
             assert "ту же кнопку" in responses[-1].text
-            responses = await client.send(pay, user=ADMIN, message_id=10)
+            responses = await client.send(pay, message_id=10)
             assert responses[-1].reply_markup.inline_keyboard[0][0].url == order["checkout_url"]
-            await client.send(pay, user=ADMIN, message_id=11)
+            await client.send(pay, user=SECOND_USER, message_id=10)
         first, retry, second = (call.args for call in billing.create_order.call_args_list)
         assert first == retry
         assert first[0] != second[0]
-        assert first[1:] == (ADMIN, 6, 2, "https://t.me/synthetic_bot")
+        assert first[1:] == (USER, 6, 2, "https://t.me/synthetic_bot")
+        assert second[1] == SECOND_USER
 
     asyncio.run(scenario())
 
