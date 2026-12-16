@@ -238,7 +238,7 @@ class Billing:
         self, order_id: UUID, user_id: int, plan_id: int, revision: int, return_url: str,
         *, promo_code: str | None = None,
     ):
-        """Call only from an authenticated web service; user_id is not client input."""
+        """Call only with a server-authenticated customer ID."""
         return_url = https_url(return_url)
         if promo_code is not None:
             try:

@@ -2,7 +2,7 @@ import asyncio
 import os
 from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import qrcode
 from aiogram import Bot, Dispatcher, F, Router
@@ -46,7 +46,14 @@ from tudasudavpn.notices import LABELS, MAX_OFFSET_HOURS, NoticeConflict, Notice
 from tudasudavpn.operations import KINDS as REVIEW_KINDS
 from tudasudavpn.operations import REASONS as REVIEW_REASONS
 from tudasudavpn.operations import Operations, queue_text
-from tudasudavpn.payments import pending_fulfillment, rub_text
+from tudasudavpn.payments import (
+    Billing,
+    OrderConflict,
+    PaymentError,
+    billing_from_env,
+    pending_fulfillment,
+    rub_text,
+)
 from tudasudavpn.promotions import PromoTerms, Promotions, normalize_code
 from tudasudavpn.referrals import ReferralConflict, Referrals, parse_referral
 from tudasudavpn.reissues import ReissueConflict, Reissues
@@ -153,6 +160,8 @@ def build_router(
     control_cipher: Fernet | None = None,
     node_freshness: int = 120,
     subscription_links: SubscriptionLinks | None = None,
+    *,
+    test_billing: Billing | None = None,
 ) -> Router:
     router = Router()
     def customer_admin() -> CustomerAdmin:
@@ -1366,7 +1375,7 @@ def build_router(
             return
         await show_customer(message, user_id)
 
-    async def show_plans(message: Message, page: int, *, admin: bool) -> None:
+    async def show_plans(message: Message, page: int, *, admin: bool, user_id: int) -> None:
         plans = await store.list_plans(
             page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=admin, rub_only=not admin,
         )
@@ -1393,6 +1402,15 @@ def build_router(
         body = "\n".join(lines) or empty
         prefix = "admin:catalog" if admin else "catalog"
         buttons = []
+        can_test = test_billing is not None and can_admin(
+            user_id, message.chat.type, settings.admin_ids,
+        )
+        if not admin and can_test and lines:
+            guide = "Выберите тариф ниже. Бот подготовит ссылку тестовой оплаты через ЮKassa."
+            buttons.extend(
+                (f"Тестовая оплата · {plan.name[:35]}", f"test_pay:{plan.id:x}:{plan.revision:x}")
+                for plan in plans[:PAGE_SIZE]
+            )
         if admin:
             buttons.append(("➕ Создать тариф", "admin:new"))
             buttons.extend(
@@ -1406,6 +1424,75 @@ def build_router(
         buttons.append(ADMIN_HOME if admin else HOME)
         await message.answer(f"{title}\n\n{body}\n\n{guide}",
                              reply_markup=keyboard(*buttons))
+
+    @router.callback_query(F.data.regexp(r"\Avpn:test_pay:[0-9a-f]{1,16}:[0-9a-f]{1,16}\Z"))
+    async def test_payment(callback: CallbackQuery) -> None:
+        message = callback.message
+        user_id = callback.from_user.id
+        if (
+            test_billing is None or not isinstance(message, Message)
+            or not is_private(message, user_id)
+            or not can_admin(user_id, message.chat.type, settings.admin_ids)
+        ):
+            await callback.answer("Доступ запрещён.", show_alert=True)
+            return
+        await callback.answer("Готовим ссылку ЮKassa…")
+        bot_user = await callback.bot.get_me()
+        if not bot_user.username:
+            await message.answer("Не удалось подготовить ссылку. Проверьте имя бота в Telegram.")
+            return
+        _, _, raw_plan, raw_revision = callback.data.split(":")
+        plan_id, revision = int(raw_plan, 16), int(raw_revision, 16)
+        if not 0 < plan_id < 2**63 or not 0 < revision < 2**63:
+            await message.answer("Номер тарифа недоступен. Откройте список тарифов заново.")
+            return
+        order_id = uuid5(
+            NAMESPACE_URL,
+            f"tudasudavpn:test:{bot_user.id}:{user_id}:{message.message_id}:{plan_id}:{revision}",
+        )
+        try:
+            await store.register(user_id)
+            await asyncio.to_thread(
+                test_billing.create_order, order_id, user_id, plan_id, revision,
+                f"https://t.me/{bot_user.username}",
+            )
+            order = await asyncio.to_thread(test_billing.reconcile, order_id)
+        except OrderConflict:
+            await message.answer(
+                "Заказ недоступен. Откройте актуальный список тарифов.",
+                reply_markup=keyboard(("Тарифы", "catalog:0")),
+            )
+            return
+        except PaymentError:
+            await message.answer(
+                "ЮKassa пока не вернула ссылку. Нажмите ту же кнопку тарифа ещё раз. "
+                "Бот проверит текущий заказ.",
+            )
+            return
+        if order["status"] == "pending" and order["checkout_url"]:
+            await message.answer(
+                f"Тестовый заказ готов\n\n{order['plan_name']} · "
+                f"{rub_text(order['amount_kopecks'])} ₽\n"
+                "Откройте страницу ЮKassa, чтобы продолжить.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="Открыть ЮKassa", url=order["checkout_url"]),
+                ]]),
+                parse_mode=None, protect_content=True,
+            )
+        elif order["status"] == "paid":
+            await message.answer(
+                "ЮKassa подтвердила тестовую оплату. Проверьте доступ в разделе «Моя подписка».",
+                reply_markup=keyboard(("Моя подписка", "subscription")),
+            )
+        elif order["status"] == "canceled":
+            await message.answer(
+                "ЮKassa отменила заказ. Для новой попытки снова откройте список тарифов.",
+                reply_markup=keyboard(("Тарифы", "catalog:0")),
+            )
+        else:
+            await message.answer(
+                "Ссылка пока недоступна. Нажмите ту же кнопку тарифа, чтобы проверить заказ.",
+            )
 
     async def show_plan(message: Message, plan: Plan) -> None:
         visible = "Опубликован" if plan.published else "Скрыт"
@@ -1921,7 +2008,9 @@ def build_router(
         elif action.startswith("admin:reviews:"):
             await show_reviews(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith(("catalog:", "admin:catalog:")):
-            await show_plans(message, int(action.rsplit(":", 1)[1]), admin=admin_action)
+            await show_plans(
+                message, int(action.rsplit(":", 1)[1]), admin=admin_action, user_id=user_id,
+            )
         elif action.startswith("admin:nodes:"):
             await show_nodes(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith("admin:node:"):
@@ -2285,7 +2374,10 @@ async def main() -> None:
     engine = create_async_engine(
         os.environ["DATABASE_URL"], pool_pre_ping=True, hide_parameters=True,
     )
+    test_billing = None
     try:
+        if os.environ.get("BOT_YOOKASSA_ADMIN_TEST") == "1":
+            test_billing = billing_from_env()
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
         control_cipher = Fernet(control_key) if control_key else None
@@ -2299,7 +2391,7 @@ async def main() -> None:
         )
         dispatcher.include_router(
             build_router(settings, BotStore(engine), cipher, control_cipher, freshness,
-                         subscription_links),
+                         subscription_links, test_billing=test_billing),
         )
         async with Bot(token=settings.bot_token) as bot:
             await dispatcher.start_polling(
@@ -2308,6 +2400,9 @@ async def main() -> None:
                 allowed_updates=dispatcher.resolve_used_update_types(),
             )
     finally:
+        if test_billing is not None:
+            test_billing.provider.http.close()
+            test_billing.engine.dispose()
         await engine.dispose()
 
 
