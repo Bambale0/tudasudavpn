@@ -130,6 +130,13 @@ def https_url(value: str) -> str:
     return value
 
 
+def checkout_origin_url(value: str) -> str:
+    parsed = urlsplit(https_url(value))
+    if value != f"https://{parsed.netloc}":
+        raise ValueError("CHECKOUT_ORIGIN must be an HTTPS origin")
+    return value
+
+
 def rub_text(amount: int) -> str:
     return f"{amount // 100}.{amount % 100:02d}"
 

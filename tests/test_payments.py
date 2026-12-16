@@ -395,8 +395,21 @@ def test_hosted_checkout_binds_provider_order_to_verified_telegram_user(setup):
     assert invalid.status_code == 422 and "Вернуться к тарифам" in invalid.text
     assert customer.post("/orders", data={"intent": "forged"}).status_code == 401
     assert sign_in(customer, 123, break_nonce=True).status_code == 400
-    assert sign_in(customer, 123).status_code == 303
-    catalog = customer.get("/")
+    chosen = customer.get(f"/?plan_id={plan_id}&revision=1")
+    assert chosen.status_code == 200 and "тот же аккаунт Telegram" in chosen.text
+    signed_in = sign_in(customer, 123)
+    assert signed_in.status_code == 303
+    assert signed_in.headers["location"] == f"/?plan_id={plan_id}&revision=1"
+    stale = customer.get(f"/?plan_id={plan_id}&revision=2")
+    assert stale.status_code == 409 and 'name="intent"' not in stale.text
+    with billing.engine.begin() as db:
+        db.execute(plans.insert().values(
+            name="Другой тариф", duration_days=60, price_stars=100,
+            price_kopecks=199000, published=True,
+        ))
+    catalog = customer.get(signed_in.headers["location"])
+    assert "Другой тариф" not in catalog.text
+    assert "Тестовая оплата" in catalog.text
     assert catalog.headers["cache-control"] == "no-store"
     intent, = re.findall(r'name="intent" value="([^"]+)"', catalog.text)
     assert customer.post("/orders", data={"intent": intent + "tampered"}).status_code == 403

@@ -25,6 +25,16 @@ same button on the same catalog message retries the same order. Open a new
 catalog to start another test order. Keep the existing payment and fulfillment
 workers running to observe the test payment and provision staging access.
 
+The Telegram catalog always retains one action for each published RUB tariff.
+When the authorized storefront is deployed and verified, set
+`BOT_CHECKOUT_ENABLED=1` and the same `CHECKOUT_ORIGIN` in the bot environment.
+The buttons open the independent HTTPS checkout with the plan ID and revision;
+Telegram login preserves that selection, and a signed POST initiates the
+YooKassa order at the database price. An expired or changed tariff requires a
+fresh selection. When no checkout is configured, the action explicitly
+reports payment unavailable instead of creating an order or displaying a
+broken URL. The existing test-shop flow remains unchanged.
+
 Set `CHECKOUT_ORIGIN` to the public HTTPS origin and register its
 `/auth/telegram/callback` URL with BotFather. Put the Telegram Login client ID,
 client secret and a random session secret generated with at least 32 bytes

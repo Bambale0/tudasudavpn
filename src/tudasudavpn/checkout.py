@@ -4,7 +4,6 @@ import os
 import secrets
 from dataclasses import dataclass, field
 from html import escape
-from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -27,7 +26,7 @@ from tudasudavpn.payments import (
     OrderConflict,
     PaymentError,
     billing_from_env,
-    https_url,
+    checkout_origin_url,
     orders,
 )
 
@@ -43,9 +42,7 @@ class CheckoutSettings:
     telegram_client_secret: str = field(repr=False)
 
     def __post_init__(self):
-        parsed = urlsplit(https_url(self.origin))
-        if self.origin != f"https://{parsed.netloc}":
-            raise ValueError("CHECKOUT_ORIGIN must be an HTTPS origin")
+        checkout_origin_url(self.origin)
         if (len(self.session_key) < 43 or not self.telegram_client_id.isascii()
                 or not self.telegram_client_id.isdecimal() or not self.telegram_client_secret):
             raise ValueError("Checkout session secret and Telegram login credentials are required")
@@ -139,9 +136,26 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
             status_code=422,
         )
 
+    def selected_location(selection) -> str:
+        if (isinstance(selection, list) and len(selection) == 2
+                and all(type(value) is int and 0 < value < 2**63 for value in selection)):
+            return f"/?plan_id={selection[0]}&revision={selection[1]}"
+        return "/"
+
     @app.get("/", response_class=HTMLResponse)
-    def catalog(request: Request) -> HTMLResponse:
+    def catalog(
+        request: Request, plan_id: int | None = None, revision: int | None = None,
+    ) -> HTMLResponse:
+        selected = plan_id is not None or revision is not None
+        selection = [plan_id, revision] if selected else None
+        if selected and selected_location(selection) == "/":
+            return page("Тариф недоступен", '<p><a href="/">Посмотреть тарифы</a></p>',
+                        status_code=422)
         if "user_id" not in request.session:
+            if selected:
+                request.session["selected_tariff"] = selection
+            else:
+                request.session.pop("selected_tariff", None)
             return page(
                 "Подписка tuda suda VPN",
                 '<p>Войдите через тот же аккаунт Telegram, который используете в боте. '
@@ -150,13 +164,22 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
             )
         with billing.engine.connect() as db:
             allowed = can_purchase(db, request.session["user_id"])
-            available = db.execute(sa.select(
+            query = sa.select(
                 plans.c.id, plans.c.revision, plans.c.name, plans.c.duration_days,
                 plans.c.price_kopecks,
-            ).where(plans.c.published, plans.c.price_kopecks > 0).order_by(plans.c.id)).all()
+            ).where(plans.c.published, plans.c.price_kopecks > 0)
+            if selected:
+                query = query.where(plans.c.id == plan_id, plans.c.revision == revision)
+            available = db.execute(query.order_by(plans.c.id)).all()
             recent = db.execute(sa.select(orders.c.id, orders.c.plan_name).where(
                 orders.c.user_id == request.session["user_id"], billing.scope(),
             ).order_by(orders.c.created_at.desc(), orders.c.id.desc()).limit(5)).all()
+        if selected and not available:
+            return page(
+                "Тариф изменился или недоступен",
+                '<p>Выберите актуальный тариф. <a href="/">Посмотреть тарифы</a></p>',
+                status_code=409,
+            )
         cards = []
         for plan in available if allowed else ():
             intent = intents.dumps([
@@ -185,8 +208,10 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
             catalog_text += f"<h2>Последние заказы</h2><ul>{items}</ul>"
         logout = escape(logout_csrf.dumps(request.session["nonce"]))
         return page(
-            "Тарифы", '<p><strong>Тестовая оплата через ЮKassa.</strong></p>'
-            '<p>Выберите тариф. Промокод можно добавить перед переходом в ЮKassa. '
+            "Тарифы", (
+                '<p><strong>Тестовая оплата через ЮKassa.</strong></p>' if billing.test_mode
+                else '<p>Оплата через ЮKassa.</p>'
+            ) + '<p>Выберите тариф. Промокод можно добавить перед переходом в ЮKassa. '
             'Статус созданного заказа доступен в списке ниже.</p>' + catalog_text
             + f'<form method="post" action="/logout"><input type="hidden" name="token" '
             f'value="{logout}"><button type="submit">Выйти</button></form>',
@@ -196,7 +221,10 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
     async def begin_login(request: Request):
         if "user_id" in request.session:
             return RedirectResponse("/", status_code=303)
+        selection = request.session.get("selected_tariff")
         request.session.clear()
+        if selected_location(selection) != "/":
+            request.session["selected_tariff"] = selection
         return await login.authorize_redirect(request, f"{settings.origin}/auth/telegram/callback")
 
     def register_customer(user_id: int) -> None:
@@ -227,9 +255,10 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
                 status_code=403,
             )
         await run_in_threadpool(register_customer, user_id)
+        location = selected_location(request.session.get("selected_tariff"))
         request.session.clear()
         request.session.update(user_id=user_id, nonce=secrets.token_urlsafe(32))
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse(location, status_code=303)
 
     @app.post("/logout")
     def logout(request: Request, token: str = Form(max_length=1024)):

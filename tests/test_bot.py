@@ -112,11 +112,13 @@ class Telegram:
         return [call.args[1] for call in self.api.await_args_list]
 
 
-def telegram(bot, store, cipher=None, *, test_billing=None, subscription_links=None):
+def telegram(bot, store, cipher=None, *, test_billing=None, subscription_links=None,
+             checkout_origin=None):
     dispatcher = Dispatcher()
     dispatcher.include_router(build_router(
         Settings("unused", frozenset({ADMIN})), store, cipher,
         subscription_links=subscription_links, test_billing=test_billing,
+        checkout_origin=checkout_origin,
     ))
     api = AsyncMock(return_value=True)
     client = Telegram(bot, dispatcher, api)
@@ -179,6 +181,36 @@ def test_staging_checkout_buttons_are_private_and_retry_the_same_order():
         assert first[0] != second[0]
         assert first[1:] == (USER, 6, 2, "https://t.me/synthetic_bot")
         assert second[1] == SECOND_USER
+
+    asyncio.run(scenario())
+
+
+def test_tariff_buttons_link_exact_plan_and_explain_disabled_checkout():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        store.list_plans.return_value = [Plan(
+            id=6, name="Базовая", duration_days=30, price_stars=1,
+            published=True, revision=2, price_kopecks=100_000,
+        )]
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(bot, store)
+            _, catalog = await client.send("vpn:catalog:0")
+            button = catalog.reply_markup.inline_keyboard[0][0]
+            assert button.text == "Оформить · Базовая"
+            assert button.callback_data == "vpn:buy:6:2"
+            assert "временно недоступна" in catalog.text
+            unavailable, = await client.send(button.callback_data)
+            assert unavailable.show_alert and "временно недоступна" in unavailable.text
+            client = telegram(bot, store, checkout_origin="https://shop.example.invalid")
+            _, catalog = await client.send("vpn:catalog:0")
+            button = catalog.reply_markup.inline_keyboard[0][0]
+            assert button.text == "Оформить · Базовая"
+            assert button.url == "https://shop.example.invalid/?plan_id=6&revision=2"
+            _, admin = await client.send("vpn:admin:catalog:0", user=ADMIN)
+            assert all(button.url is None for row in admin.reply_markup.inline_keyboard
+                       for button in row)
+            denied, = await client.send("vpn:buy:6:2", chat_id=SECOND_USER)
+            assert denied.show_alert
 
     asyncio.run(scenario())
 
@@ -336,7 +368,10 @@ def test_private_menu_with_postgres(database_url):
                 _, first = await client.send("vpn:catalog:0")
                 assert "Тариф 0" in first.text and "Тариф 8" not in first.text
                 assert "1000.00 ₽" in first.text and "⭐" not in first.text
-                assert first.reply_markup.inline_keyboard[0][0].callback_data == "vpn:catalog:1"
+                assert any(button.callback_data == "vpn:catalog:1"
+                           for row in first.reply_markup.inline_keyboard for button in row)
+                assert sum(button.callback_data.startswith("vpn:buy:")
+                           for row in first.reply_markup.inline_keyboard for button in row) == 8
                 _, second = await client.send("vpn:catalog:1")
                 assert "Тариф 8" in second.text and "Тариф 9" not in second.text
                 assert "Тариф 10" not in second.text

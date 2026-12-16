@@ -54,6 +54,7 @@ from tudasudavpn.payments import (
     OrderConflict,
     PaymentError,
     billing_from_env,
+    checkout_origin_url,
     payment_test_mode,
     pending_fulfillment,
     rub_text,
@@ -218,7 +219,10 @@ def build_router(
     *,
     test_billing: Billing | None = None,
     payment_test: bool = True,
+    checkout_origin: str | None = None,
 ) -> Router:
+    if checkout_origin is not None:
+        checkout_origin = checkout_origin_url(checkout_origin)
     router = Router()
     def customer_admin() -> CustomerAdmin:
         return CustomerAdmin(store.engine, control_cipher)
@@ -1491,12 +1495,26 @@ def build_router(
         body = "\n".join(lines) or empty
         prefix = "admin:catalog" if admin else "catalog"
         buttons = []
-        if not admin and test_billing is not None and lines:
-            guide = "Выберите тариф ниже. Бот подготовит ссылку на оплату в ЮKassa."
-            buttons.extend(
-                (f"Оформить · {plan.name[:35]}", f"test_pay:{plan.id:x}:{plan.revision:x}")
-                for plan in plans[:PAGE_SIZE]
-            )
+        purchase_rows = []
+        if not admin and lines:
+            if test_billing is not None:
+                guide = "Выберите тариф ниже. Бот подготовит ссылку на оплату в ЮKassa."
+                buttons.extend(
+                    (f"Оформить · {plan.name[:35]}", f"test_pay:{plan.id:x}:{plan.revision:x}")
+                    for plan in plans[:PAGE_SIZE]
+                )
+            elif checkout_origin is not None:
+                guide = "Выберите тариф и подтвердите заказ на странице оплаты."
+                purchase_rows = [[InlineKeyboardButton(
+                    text=f"Оформить · {plan.name[:35]}", style="primary",
+                    url=f"{checkout_origin}/?plan_id={plan.id}&revision={plan.revision}",
+                )] for plan in plans[:PAGE_SIZE]]
+            else:
+                guide = "Оплата временно недоступна. Выберите тариф, чтобы узнать подробнее."
+                buttons.extend(
+                    (f"Оформить · {plan.name[:35]}", f"buy:{plan.id:x}:{plan.revision:x}")
+                    for plan in plans[:PAGE_SIZE]
+                )
         if admin:
             buttons.append(("➕ Создать тариф", "admin:new"))
             buttons.extend(
@@ -1508,10 +1526,23 @@ def build_router(
         if len(plans) > PAGE_SIZE:
             buttons.append(("Следующая страница", f"{prefix}:{page + 1}"))
         buttons.append(ADMIN_HOME if admin else HOME)
-        await answer_menu(
-            message, f"{title}\n\n{body}\n\n{guide}",
-            keyboard(*buttons, primary="admin:new" if admin else None),
-        )
+        markup = keyboard(*buttons, primary="admin:new" if admin else None)
+        if purchase_rows:
+            markup = InlineKeyboardMarkup(
+                inline_keyboard=[*purchase_rows, *markup.inline_keyboard],
+            )
+        await answer_menu(message, f"{title}\n\n{body}\n\n{guide}", markup)
+
+    @router.callback_query(F.data.regexp(r"\Avpn:buy:[0-9a-f]{1,16}:[0-9a-f]{1,16}\Z"))
+    async def unavailable_purchase(callback: CallbackQuery) -> None:
+        if not isinstance(callback.message, Message) or not is_private(
+            callback.message, callback.from_user.id,
+        ):
+            await callback.answer("Доступ запрещён.", show_alert=True)
+            return
+        text = ("Откройте актуальный список тарифов."
+                if checkout_origin or test_billing else "Оплата временно недоступна.")
+        await callback.answer(text, show_alert=True)
 
     @router.callback_query(F.data.regexp(r"\Avpn:test_pay:[0-9a-f]{1,16}:[0-9a-f]{1,16}\Z"))
     async def test_payment(callback: CallbackQuery) -> None:
@@ -2491,6 +2522,9 @@ async def main() -> None:
         payment_test = payment_test_mode()
         if payment_test and os.environ.get("BOT_YOOKASSA_TEST") == "1":
             test_billing = billing_from_env()
+        checkout_origin = None
+        if os.environ.get("BOT_CHECKOUT_ENABLED") == "1":
+            checkout_origin = checkout_origin_url(os.environ["CHECKOUT_ORIGIN"])
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
         control_cipher = Fernet(control_key) if control_key else None
@@ -2505,7 +2539,7 @@ async def main() -> None:
         dispatcher.include_router(
             build_router(settings, BotStore(engine), cipher, control_cipher, freshness,
                          subscription_links, test_billing=test_billing,
-                         payment_test=payment_test),
+                         payment_test=payment_test, checkout_origin=checkout_origin),
         )
         async with Bot(token=settings.bot_token) as bot:
             await dispatcher.start_polling(
