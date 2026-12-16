@@ -177,10 +177,14 @@ class BotStore:
         async with self.engine.begin() as connection:
             await connection.execute(statement)
 
-    async def list_plans(self, offset: int, limit: int, *, include_hidden: bool) -> list[Plan]:
+    async def list_plans(
+        self, offset: int, limit: int, *, include_hidden: bool, rub_only: bool = False,
+    ) -> list[Plan]:
         query = sa.select(*plan_columns()).order_by(plans.c.id).offset(offset).limit(limit)
         if not include_hidden:
             query = query.where(plans.c.published)
+        if rub_only:
+            query = query.where(plans.c.price_kopecks > 0)
         async with self.engine.connect() as connection:
             return [Plan(*row) for row in await connection.execute(query)]
 
