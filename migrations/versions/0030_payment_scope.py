@@ -12,6 +12,9 @@ def upgrade() -> None:
         "provider_test", sa.Boolean(), nullable=False, server_default=sa.true(),
     ))
     op.add_column("payment_orders", sa.Column("provider_shop_id", sa.String(64)))
+    op.add_column("operating_expenses", sa.Column(
+        "provider_test", sa.Boolean(), nullable=False, server_default=sa.true(),
+    ))
     op.create_check_constraint(
         "ck_order_live_shop", "payment_orders",
         "provider_test OR provider_shop_id IS NOT NULL",
