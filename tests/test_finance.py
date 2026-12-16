@@ -76,6 +76,30 @@ def test_finance_counts_refund_deltas_expenses_and_distinct_buyers():
             assert report.operating_balance == -1600
             assert (report.payments, report.registrations, report.converted) == (2, 2, 1)
             assert (report.prior_buyers, report.returning_buyers) == (2, 1)
+            live = Finance(isolated, test_mode=False)
+            empty_live = await live.report("day", end)
+            assert (empty_live.gross, empty_live.refunds, empty_live.expenses) == (0, 0, 0)
+            live_order = uuid4()
+            async with isolated.begin() as db:
+                await db.execute(orders.insert().values(
+                    id=live_order, user_id=102, plan_id=plan_id, plan_revision=1,
+                    plan_name="Example", duration_days=30, amount_kopecks=7000,
+                    status="paid", paid_at=current, return_url="https://example.invalid",
+                    provider_test=False, provider_shop_id="live-shop",
+                ))
+                await db.execute(refund_observations.insert().values(
+                    order_id=live_order, total_kopecks=1000, observed_at=current,
+                ))
+            await live.record_expense(999, 21, current.date(), 500, "Live host")
+            async with isolated.begin() as db:
+                await db.execute(expenses.update().where(
+                    expenses.c.provider_test.is_(False),
+                ).values(created_at=current))
+            live_report = await live.report("day", end)
+            assert (live_report.gross, live_report.refunds, live_report.expenses) == (
+                7000, 1000, 500,
+            )
+            assert (await service.report("day", end)).gross == 3000
             entries = dict(csv.reader(StringIO(report.csv_bytes().decode("utf-8-sig"))))
             assert entries["operating_balance"] == "-16.00"
             assert entries["currency"] == "RUB"

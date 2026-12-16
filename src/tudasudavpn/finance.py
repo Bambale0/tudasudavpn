@@ -21,6 +21,7 @@ expenses = sa.Table(
     sa.Column("incurred_on", sa.Date(), nullable=False),
     sa.Column("amount_kopecks", sa.BigInteger(), nullable=False),
     sa.Column("description", sa.String(160), nullable=False),
+    sa.Column("provider_test", sa.Boolean(), nullable=False, server_default=sa.true()),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
               server_default=sa.func.now()),
     sa.CheckConstraint("amount_kopecks > 0", name="ck_expense_amount"),
@@ -41,6 +42,7 @@ class FinanceReport:
     converted: int
     prior_buyers: int
     returning_buyers: int
+    test_mode: bool = True
 
     @property
     def operating_balance(self) -> int:
@@ -52,7 +54,8 @@ class FinanceReport:
         writer.writerow(("metric", "value"))
         writer.writerows((
             ("start_utc", self.start.isoformat()), ("end_utc", self.end.isoformat()),
-            ("currency", "RUB"), ("gross", rub_text(self.gross)),
+            ("currency", "RUB"), ("mode", "test" if self.test_mode else "live"),
+            ("gross", rub_text(self.gross)),
             ("refunds", rub_text(self.refunds)), ("recorded_expenses", rub_text(self.expenses)),
             ("operating_balance", signed_rub(self.operating_balance)),
             ("verified_payments", self.payments), ("registrations", self.registrations),
@@ -81,8 +84,9 @@ def period_bounds(period: str, now: datetime) -> tuple[datetime, datetime]:
 
 
 class Finance:
-    def __init__(self, engine: AsyncEngine):
+    def __init__(self, engine: AsyncEngine, *, test_mode: bool = True):
         self.engine = engine
+        self.test_mode = test_mode
 
     async def record_expense(
         self, actor: int, message_id: int, incurred_on: date, amount: int, description: str,
@@ -100,13 +104,13 @@ class Finance:
                 )
         await db.execute(insert(expenses).values(
             actor_id=actor, message_id=message_id, incurred_on=incurred_on,
-            amount_kopecks=amount, description=description,
+            amount_kopecks=amount, description=description, provider_test=self.test_mode,
         ).on_conflict_do_nothing(constraint="uq_expense_request"))
         row = (await db.execute(sa.select(expenses).where(
             expenses.c.actor_id == actor, expenses.c.message_id == message_id,
         ))).mappings().one()
-        if (row["incurred_on"], row["amount_kopecks"], row["description"]) != (
-            incurred_on, amount, description,
+        if (row["incurred_on"], row["amount_kopecks"], row["description"],
+                row["provider_test"]) != (incurred_on, amount, description, self.test_mode,
         ):
             raise ValueError("Expense request already used")
         return row["id"]
@@ -118,9 +122,11 @@ class Finance:
             users.c.registered_at >= start, users.c.registered_at < end,
         ).cte()
         current = sa.select(orders.c.user_id, orders.c.amount_kopecks).where(
+            orders.c.provider_test == self.test_mode,
             orders.c.status == "paid", orders.c.paid_at >= start, orders.c.paid_at < end,
         ).cte()
         prior = sa.select(orders.c.user_id).where(
+            orders.c.provider_test == self.test_mode,
             orders.c.status == "paid", orders.c.paid_at >= previous, orders.c.paid_at < start,
         ).distinct().cte()
         observations = refund_observations.c
@@ -130,6 +136,8 @@ class Finance:
         )
         deltas = sa.select(
             observations.observed_at, (observations.total_kopecks - previous_total).label("delta"),
+        ).select_from(refund_observations.join(orders)).where(
+            orders.c.provider_test == self.test_mode,
         ).subquery()
         report = sa.select(
             sa.select(sa.func.coalesce(sa.func.sum(current.c.amount_kopecks), 0)).scalar_subquery(),
@@ -137,6 +145,7 @@ class Finance:
                 deltas.c.observed_at >= start, deltas.c.observed_at < end,
             ).scalar_subquery(),
             sa.select(sa.func.coalesce(sa.func.sum(expenses.c.amount_kopecks), 0)).where(
+                expenses.c.provider_test == self.test_mode,
                 expenses.c.incurred_on.between(start.date(), end.date()),
                 expenses.c.created_at < end,
             ).scalar_subquery(),
@@ -152,4 +161,6 @@ class Finance:
         )
         async with self.engine.connect() as db:
             totals = (await db.execute(report)).one()
-        return FinanceReport(start, end, *(int(value) for value in totals))
+        return FinanceReport(
+            start, end, *(int(value) for value in totals), test_mode=self.test_mode,
+        )

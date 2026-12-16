@@ -277,6 +277,64 @@ def test_live_key_rejected_before_network():
         YooKassa("test", "live_synthetic")
 
 
+def test_live_mode_never_replays_test_or_other_shop_orders(setup):
+    test_billing, gateway, test_order, plan_id = setup
+    gateway.test = False
+    live_provider = YooKassa(
+        "live-shop", "live_synthetic", test_mode=False, transport=httpx.MockTransport(gateway),
+    )
+    live = Billing(test_billing.engine, live_provider)
+    other_provider = YooKassa(
+        "other-shop", "live_synthetic", test_mode=False, transport=httpx.MockTransport(gateway),
+    )
+    other = Billing(test_billing.engine, other_provider)
+    try:
+        assert live.order(test_order) is None
+        assert live.reconcile(test_order) is None
+        assert live.run_due() == 0
+        assert gateway.keys == []
+        with pytest.raises(OrderConflict):
+            live.create_order(test_order, 123, plan_id, 1, "https://shop.example.invalid")
+        live_order = uuid4()
+        row = live.create_order(live_order, 123, plan_id, 1, "https://shop.example.invalid")
+        assert row["provider_test"] is False
+        assert row["provider_shop_id"] == "live-shop"
+        assert test_billing.order(live_order) is None
+        assert other.order(live_order) is None
+        assert other.run_due() == 0
+        assert other.reconcile(live_order) is None
+        with pytest.raises(OrderConflict):
+            other.create_order(live_order, 123, plan_id, 1, "https://shop.example.invalid")
+        gateway.test = True
+        with pytest.raises(PaymentError):
+            live.reconcile(live_order)
+        gateway.test = False
+        gateway.status = "succeeded"
+        assert live.reconcile(live_order)["status"] == "paid"
+        assert gateway.keys == [str(live_order), str(live_order)]
+        with live.engine.connect() as db:
+            assert db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 1
+        assert test_billing.order(test_order)["status"] == "creating"
+    finally:
+        live_provider.http.close()
+        other_provider.http.close()
+
+
+def test_explicit_mode_and_credentials_are_required(monkeypatch):
+    from tudasudavpn.payments import payment_test_mode
+
+    for key in ("YOOKASSA_MODE", "YOOKASSA_TEST_ENABLED", "YOOKASSA_LIVE_ENABLED"):
+        monkeypatch.delenv(key, raising=False)
+    assert payment_test_mode() is True
+    monkeypatch.setenv("YOOKASSA_MODE", "live")
+    assert payment_test_mode() is False
+    monkeypatch.setenv("YOOKASSA_MODE", "typo")
+    with pytest.raises(ValueError):
+        payment_test_mode()
+    with pytest.raises(ValueError, match="live credentials"):
+        YooKassa("live-shop", "test_synthetic", test_mode=False)
+
+
 def test_wrong_provider_order_rejected_on_reconciliation(setup):
     billing, gateway, order_id, _ = setup
     billing.reconcile(order_id)

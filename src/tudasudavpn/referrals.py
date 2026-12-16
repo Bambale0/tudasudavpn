@@ -67,9 +67,10 @@ def parse_referral(payload: str) -> str | None:
     return payload[2:] if re.fullmatch(r"r_[0-9a-f]{32}", payload) else None
 
 
-def qualified_order():
+def qualified_order(test_mode: bool = True):
     """Only locally verified, delivered, unrefunded RUB orders qualify."""
     return sa.and_(
+        orders.c.provider_test == test_mode,
         orders.c.status == "paid", orders.c.provider_id.is_not(None),
         orders.c.paid_at.is_not(None), orders.c.refunded_kopecks == 0,
         outbox.c.processed_at.is_not(None), outbox.c.review_reason.is_(None),
@@ -78,8 +79,9 @@ def qualified_order():
 
 
 class Referrals:
-    def __init__(self, engine: AsyncEngine):
+    def __init__(self, engine: AsyncEngine, *, test_mode: bool = True):
         self.engine = engine
+        self.test_mode = test_mode
 
     async def rule(self):
         async with self.engine.connect() as db:
@@ -164,9 +166,11 @@ class Referrals:
     async def stats(self, inviter_id: int | None):
         query = sa.select(
             sa.func.count(referrals.c.invitee_id),
-            sa.func.count(awards.c.invitee_id),
-            sa.func.count().filter(grants.c.processed_at.is_not(None)),
-            sa.func.count().filter(orders.c.refunded_kopecks > 0),
+            sa.func.count(awards.c.invitee_id).filter(orders.c.provider_test == self.test_mode),
+            sa.func.count().filter(grants.c.processed_at.is_not(None),
+                                   orders.c.provider_test == self.test_mode),
+            sa.func.count().filter(orders.c.refunded_kopecks > 0,
+                                   orders.c.provider_test == self.test_mode),
         ).select_from(referrals.outerjoin(awards).outerjoin(
             grants, grants.c.id == awards.c.grant_id,
         ).outerjoin(orders, orders.c.id == awards.c.order_id))
@@ -179,7 +183,7 @@ class Referrals:
         if not 0 <= offset <= 10**8 or not 1 <= limit <= 20:
             raise ValueError
         eligible = sa.select(orders.c.id).join(outbox).where(
-            orders.c.user_id == referrals.c.invitee_id, qualified_order(),
+            orders.c.user_id == referrals.c.invitee_id, qualified_order(self.test_mode),
             outbox.c.processed_at + referrals.c.hold_days * sa.text("interval '1 day'")
             <= sa.func.now(),
         ).order_by(orders.c.paid_at, orders.c.id).limit(1).correlate(referrals).scalar_subquery()
@@ -204,7 +208,8 @@ class Referrals:
             ref = (await db.execute(sa.select(referrals).where(
                 referrals.c.invitee_id == invitee,
             ).with_for_update())).mappings().one_or_none()
-            if order is None or ref is None or order["user_id"] != invitee:
+            if (order is None or ref is None or order["user_id"] != invitee
+                    or order["provider_test"] is not self.test_mode):
                 raise ReferralConflict
             existing = (await db.execute(sa.select(awards).where(
                 awards.c.invitee_id == invitee,
@@ -219,7 +224,7 @@ class Referrals:
             now = await db.scalar(sa.select(sa.func.clock_timestamp()))
             delivered = await db.scalar(sa.select(outbox.c.processed_at).select_from(
                 orders.join(outbox),
-            ).where(orders.c.id == order_id, qualified_order()))
+            ).where(orders.c.id == order_id, qualified_order(self.test_mode)))
             if delivered is None or delivered + timedelta(days=ref["hold_days"]) > now:
                 raise ReferralConflict
             customer = (await db.execute(sa.select(users).where(

@@ -1,4 +1,4 @@
-# YooKassa: isolated test payment backend
+# YooKassa: test and explicitly authorized live payment backend
 
 YooKassa is the primary RUB provider for an independent website. In-Telegram
 digital sales remain subject to the Telegram Stars requirement.
@@ -33,9 +33,10 @@ algorithm. Serve the storefront behind a TLS proxy with request size and
 rate limits and redact the OAuth callback query from proxy logs. Keep the
 payment worker active so an ambiguous provider timeout can recover.
 
-Test shop only: set YOOKASSA_TEST_ENABLED=1, YOOKASSA_SHOP_ID and
-YOOKASSA_SECRET_KEY in the protected environment. The adapter rejects non-test-prefixed secrets before sending requests and
-responses without test=true. Use only a separately configured test shop. Run the separate worker via
+For staging, keep YOOKASSA_MODE=test (the default), YOOKASSA_TEST_ENABLED=1,
+YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY in the protected environment.
+The adapter checks the test_ prefix and requires test=true in provider responses.
+Use a separately configured test shop. Run the separate worker via
 python -m tudasudavpn.payments. Run the webhook app with
 uvicorn tudasudavpn.payment_api:app_factory --factory behind HTTPS with request
 size/rate limits, no body logging and YooKassa source-IP verification at the
@@ -83,4 +84,40 @@ silently dropped. The migration conservatively fences unresolved legacy
 orders for accounts with past block/revoke events or an active block. Stop
 old fulfillment writers before migration; downgrade requires reconciliation.
 A prepared or historically revoked subscription may require manual resolution
-before a new grant. No automatic refund or production payment is enabled.
+before a new grant. No automatic refund is enabled. Live credentials do not activate sales by themselves.
+
+## Explicit commercial cutover
+
+Do not start live workers or publish a live storefront until the release gates,
+merchant setup, receipts/fiscalization and authenticated HTTPS checkout have
+been verified. Stop old writers before migration 0030. The migration records
+all historical orders and expenses as test; it never deletes or converts them.
+New orders bind the provider mode and shop ID. Old checkout intents, orders,
+provider notifications and polling jobs cannot be replayed in the other mode.
+Legacy test orders without a recorded shop ID remain test-only: reconcile them
+with the original test shop before replacing its credentials.
+
+For an authorized live deployment, set YOOKASSA_MODE=live and
+YOOKASSA_LIVE_ENABLED=1 consistently in the protected environment of the
+payment worker, webhook, storefront, bot and fulfillment services. Replace
+both YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY with the live shop's values;
+remove BOT_YOOKASSA_TEST=1. The live adapter requires a live_ secret and an
+authenticated provider response with test=false. Do not copy test secrets,
+orders or callbacks into the live shop. Use only the independent authenticated
+web checkout for RUB sales; the bot's test RUB buttons are disabled in live mode.
+
+Before enabling live checkout, configure VPN_LIVE_FULFILLMENT_ENABLED=1 and
+an explicitly authorized VPN_LIVE_NODES_JSON pool (or VPN_LIVE_NODE_ID and
+VPN_LIVE_CONFIG_TEMPLATE). It must consist of registered non-test nodes.
+Do not change a test node's classification merely to pass this check. Run
+fulfillment --check-config, test the node and ensure the service is running.
+Review old staging assignments, unfinished grants, trials, reissues,
+refunds and referral awards before cutover: assignments to test nodes are not
+silently moved, old awards are not duplicated, and the historical data remains
+available. Reconcile unresolved test orders using test credentials, not live
+credentials. Run only one fulfillment mode against a database at a time.
+Finance and referral views select the configured mode; historical test payments
+and expenses do not become commercial revenue.
+
+No live keys, host addresses or secrets belong in Git. Activation still
+requires operator approval and a measured end-to-end smoke on the live stack.
