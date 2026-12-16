@@ -96,7 +96,9 @@ def test_finance_counts_refund_deltas_expenses_and_distinct_buyers():
                     expenses.c.provider_test.is_(False),
                 ).values(created_at=current))
             live_report = await live.report("day", end)
-            assert (live_report.gross, live_report.refunds, live_report.expenses) == (7000, 1000, 500)
+            assert (live_report.gross, live_report.refunds, live_report.expenses) == (
+                7000, 1000, 500,
+            )
             assert (await service.report("day", end)).gross == 3000
             entries = dict(csv.reader(StringIO(report.csv_bytes().decode("utf-8-sig"))))
             assert entries["operating_balance"] == "-16.00"
