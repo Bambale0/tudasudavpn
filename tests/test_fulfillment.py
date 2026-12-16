@@ -18,7 +18,7 @@ from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.customer_admin import CustomerAdmin
 from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, cycle_heartbeat, metadata
 from tudasudavpn.manual_grants import ManualGrants, grants
-from tudasudavpn.payments import Billing, Payment, orders, outbox
+from tudasudavpn.payments import Billing, Payment, YooKassa, orders, outbox
 from tudasudavpn.referrals import awards, referrals
 from tudasudavpn.reissues import ReissueConflict, Reissues
 from tudasudavpn.trials import TrialConflict, Trials, trial_rule, trials
@@ -99,6 +99,42 @@ def stage():
         with engine.begin() as db:
             db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
         engine.dispose()
+
+
+def test_live_fulfillment_cannot_consume_test_orders_or_test_nodes(stage):
+    test_order = stage.pay()
+    provider = YooKassa("live-shop", "live_synthetic", test_mode=False)
+    provider.get = Mock()
+    live = Billing(stage.engine, provider)
+    live_order, provider_id = uuid4(), uuid4()
+    live.create_order(live_order, 456, stage.plan_id, 1, "https://shop.example.invalid")
+    payment = Payment(provider_id, live_order, 100000, "succeeded", True, False, 0, None)
+    provider.get.return_value = payment
+    live.apply(payment)
+    test_node = TestNode(stage.reg.node_id, "vless://{uuid}@vpn.example.invalid:443")
+    try:
+        with pytest.raises(ValueError, match="modes must agree"):
+            Fulfillment(live, stage.control, stage.cipher, test_node)
+        wrong = Fulfillment(live, stage.control, stage.cipher, test_node, test_mode=False)
+        assert wrong.process(test_order) == "waiting_payment"
+        assert wrong.process(live_order) == "waiting_test_node"
+        assert stage.subscription(456) is None
+        reg = stage.control.register(test_fulfillment=False)
+        stage.control.fetch(reg.node_id, reg.token)
+        worker = Fulfillment(
+            live, stage.control, stage.cipher,
+            TestNode(reg.node_id, "vless://{uuid}@vpn.example.invalid:443"),
+            test_mode=False,
+        )
+        assert worker.process(live_order) == "waiting_ack"
+        snapshot = stage.control.fetch(reg.node_id, reg.token)
+        stage.control.acknowledge(reg.node_id, reg.token, snapshot.revision)
+        assert worker.process(live_order) == "complete"
+        assert stage.subscription(456) is not None
+        assert stage.subscription(123) is None
+        assert stage.worker.process(live_order) == "waiting_payment"
+    finally:
+        provider.http.close()
 
 
 def test_paid_order_ack_gate_and_duplicate_workers(stage):
