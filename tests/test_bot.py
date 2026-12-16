@@ -1088,9 +1088,17 @@ def test_device_guides_and_router_content(database_url):
                         assert first.callback_data == "vpn:config" and first.style == "primary"
                     assert all(len(action.encode()) <= 64 for action in callbacks(guide))
                     assert len(default.encode("utf-16-le")) // 2 <= 3000
+                    if key in ROUTER_GUIDES:
+                        assert "vpn:guide:router" in callbacks(guide)
+                assert len(ROUTER_GUIDES) == len(set(ROUTER_GUIDES)) == 17
                 denied, = await client.send("vpn:admin:ce:guide_openwrt:0")
                 assert denied.show_alert
                 _, editor = await client.send("vpn:admin:content", user=ADMIN)
+                for key in ROUTER_GUIDES:
+                    assert f"vpn:admin:content:{key}" in callbacks(editor)
+                for key in ("guide_tplink", "guide_mikrotik", "guide_gateway"):
+                    _, item = await client.send(f"vpn:admin:content:{key}", user=ADMIN)
+                    assert item.text.endswith(GUIDES[key][1])
                 assert "vpn:admin:content:guide_openwrt" in callbacks(editor)
                 _, card = await client.send("vpn:admin:content:guide_openwrt", user=ADMIN)
                 assert card.text.endswith(GUIDES["guide_openwrt"][1])

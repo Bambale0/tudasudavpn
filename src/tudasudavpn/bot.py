@@ -40,7 +40,7 @@ from tudasudavpn.content import (
 )
 from tudasudavpn.content import LABELS as CONTENT_LABELS
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
-from tudasudavpn.device_guides import DEVICE_GUIDE_ROWS, GUIDES, ROUTER_GUIDES
+from tudasudavpn.device_guides import DEVICE_GUIDE_ROWS, GUIDE_ROUTE_PATTERN, GUIDES, ROUTER_GUIDES
 from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
 from tudasudavpn.key_message import key_message
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
@@ -1720,7 +1720,7 @@ def build_router(
     @router.callback_query(F.data.regexp(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|"
         r"news|news:on|news:off|"
-        r"guide:(?:ios|android|windows|macos|linux|tv|router|openwrt|keenetic|other_router)|"
+        rf"guide:(?:{GUIDE_ROUTE_PATTERN})|"
         r"referral|admin:referrals:[0-9]{1,9}|admin:ref[pc]:[0-9]{1,16}:[0-9a-f]{32}|"
         r"admin:find|admin:p[er]:[0-9]{1,19}:[0-9]{1,19}|"
         r"admin:promo_new|admin:promos:[0-9]{1,9}|"
@@ -2437,8 +2437,7 @@ def build_router(
             text = value_or(rows, key, GUIDES[key][1])
             button_rows = []
             if key == "guide_router":
-                openwrt, keenetic, other = (guide_button(router) for router in ROUTER_GUIDES)
-                button_rows.extend([(openwrt, keenetic), (other,)])
+                button_rows.extend(paired_rows(*(guide_button(router) for router in ROUTER_GUIDES)))
             else:
                 button_rows.append((("🔑 Показать ключ", "config"),))
             button_rows.extend([
