@@ -4,15 +4,22 @@ import asyncio
 import logging
 import os
 from datetime import timedelta
+from html import escape
 
 import sqlalchemy as sa
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from aiogram.types import (
+    CopyTextButton,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+)
+from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from tudasudavpn.bot_store import users
-from tudasudavpn.config import Settings
+from tudasudavpn.bot_store import active_subscription, subscriptions, users
+from tudasudavpn.config import Settings, decrypt_vless_config
 from tudasudavpn.notices import Notices, jobs, notice_events, render_notice, rules
 
 log = logging.getLogger(__name__)
@@ -20,10 +27,11 @@ LOCK_ID = 834197620316
 
 
 class NoticeWorker:
-    def __init__(self, engine: AsyncEngine, bot: Bot):
+    def __init__(self, engine: AsyncEngine, bot: Bot, cipher: Fernet | None = None):
         self.engine = engine
         self.bot = bot
         self.notices = Notices(engine)
+        self.cipher = cipher
 
     async def recover(self):
         async with self.engine.begin() as db:
@@ -63,18 +71,51 @@ class NoticeWorker:
             if body is None:
                 await db.execute(jobs.update().where(match).values(status="skipped"))
                 return 0
+            config = None
+            if job["kind"] == "ready" and self.cipher is not None:
+                encrypted = await db.scalar(sa.select(subscriptions.c.encrypted_config).where(
+                    subscriptions.c.user_id == job["user_id"], active_subscription(),
+                    subscriptions.c.expires_at == job["expires_at"],
+                ))
+                config = decrypt_vless_config(self.cipher, encrypted)
             await db.execute(jobs.update().where(match).values(
                 status="sending", attempts=jobs.c.attempts + 1,
             ))
         status, wait = "unknown", 0
         try:
             extra = {}
+            text = render_notice(body, job)
+            parse_mode = None
             if job["kind"] == "support_reply":
                 extra["reply_markup"] = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="Мои обращения", callback_data="vpn:tickets:0"),
                 ]])
+            elif job["kind"] == "ready":
+                buttons = [
+                    [InlineKeyboardButton(text="Android", callback_data="vpn:guide:android"),
+                     InlineKeyboardButton(text="iPhone и iPad", callback_data="vpn:guide:ios")],
+                    [InlineKeyboardButton(text="Windows", callback_data="vpn:guide:windows"),
+                     InlineKeyboardButton(text="macOS", callback_data="vpn:guide:macos")],
+                    [InlineKeyboardButton(text="Все инструкции", callback_data="vpn:instructions"),
+                     InlineKeyboardButton(text="Моя подписка", callback_data="vpn:subscription")],
+                ]
+                if config is not None:
+                    parse_mode = "HTML"
+                    text = (f"{escape(text)}\n\nВаш ключ VPN\n<code>{escape(config)}</code>\n\n"
+                            "Добавьте ключ в VPN-приложение. Выберите своё устройство ниже, "
+                            "чтобы открыть инструкцию. Храните ключ у себя.")
+                    if len(config) <= 256:
+                        buttons.insert(0, [InlineKeyboardButton(
+                            text="Скопировать ключ", copy_text=CopyTextButton(text=config),
+                        )])
+                    else:
+                        buttons.insert(0, [InlineKeyboardButton(
+                            text="Скачать ключ", callback_data="vpn:config",
+                        )])
+                extra["protect_content"] = True
+                extra["reply_markup"] = InlineKeyboardMarkup(inline_keyboard=buttons)
             await self.bot.send_message(
-                job["user_id"], render_notice(body, job), parse_mode=None,
+                job["user_id"], text, parse_mode=parse_mode,
                 link_preview_options=LinkPreviewOptions(is_disabled=True), **extra,
             )
             status = "sent"
@@ -124,12 +165,14 @@ class NoticeWorker:
 async def main():
     if os.environ.get("SERVICE_NOTICES_ENABLED") != "1":
         raise RuntimeError("Service notice worker disabled")
-    settings = Settings.from_env()
+    settings = Settings.from_env(os.environ)
     rate = int(os.environ.get("SERVICE_NOTICES_RATE", "5"))
+    key = os.environ.get("VPN_CONFIG_KEY", "").strip()
+    cipher = Fernet(key) if key else None
     engine = create_async_engine(os.environ["DATABASE_URL"], hide_parameters=True)
     try:
         async with Bot(settings.bot_token) as bot:
-            await NoticeWorker(engine, bot).run(rate)
+            await NoticeWorker(engine, bot, cipher).run(rate)
     finally:
         await engine.dispose()
 

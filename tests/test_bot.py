@@ -139,7 +139,10 @@ def test_staging_checkout_buttons_are_private_and_retry_the_same_order():
         async with Bot("12345:synthetic") as bot:
             client = telegram(bot, store, test_billing=billing)
             _, catalog = await client.send("vpn:catalog:0")
-            pay = catalog.reply_markup.inline_keyboard[0][0].callback_data
+            button = catalog.reply_markup.inline_keyboard[0][0]
+            assert button.text == "Оформить · Базовая"
+            assert "ссылку на оплату в ЮKassa" in catalog.text
+            pay = button.callback_data
             assert pay == "vpn:test_pay:6:2"
             denied, = await client.send(pay, user=ADMIN, chat_type="group", chat_id=-1)
             assert denied.show_alert
@@ -149,6 +152,7 @@ def test_staging_checkout_buttons_are_private_and_retry_the_same_order():
             responses = await client.send(pay, message_id=10)
             assert "ту же кнопку" in responses[-1].text
             responses = await client.send(pay, message_id=10)
+            assert responses[-1].text.startswith("Заказ готов к оплате")
             assert responses[-1].reply_markup.inline_keyboard[0][0].url == order["checkout_url"]
             await client.send(pay, user=SECOND_USER, message_id=10)
         first, retry, second = (call.args for call in billing.create_order.call_args_list)

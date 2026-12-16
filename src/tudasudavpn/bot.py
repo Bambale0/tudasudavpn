@@ -18,7 +18,7 @@ from aiogram.types import (
     LinkPreviewOptions,
     Message,
 )
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 from qrcode.image.pure import PyPNGImage
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from tudasudavpn.admin_drafts import AdminDrafts, DraftConflict
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
-from tudasudavpn.config import Settings, can_admin
+from tudasudavpn.config import Settings, can_admin, decrypt_vless_config
 from tudasudavpn.content import (
     FAQ,
     INSTRUCTIONS,
@@ -1403,9 +1403,9 @@ def build_router(
         prefix = "admin:catalog" if admin else "catalog"
         buttons = []
         if not admin and test_billing is not None and lines:
-            guide = "Выберите тариф ниже. Бот подготовит ссылку тестовой оплаты через ЮKassa."
+            guide = "Выберите тариф ниже. Бот подготовит ссылку на оплату в ЮKassa."
             buttons.extend(
-                (f"Тестовая оплата · {plan.name[:35]}", f"test_pay:{plan.id:x}:{plan.revision:x}")
+                (f"Оформить · {plan.name[:35]}", f"test_pay:{plan.id:x}:{plan.revision:x}")
                 for plan in plans[:PAGE_SIZE]
             )
         if admin:
@@ -1467,7 +1467,7 @@ def build_router(
             return
         if order["status"] == "pending" and order["checkout_url"]:
             await message.answer(
-                f"Тестовый заказ готов\n\n{order['plan_name']} · "
+                f"Заказ готов к оплате\n\n{order['plan_name']} · "
                 f"{rub_text(order['amount_kopecks'])} ₽\n"
                 "Откройте страницу ЮKassa, чтобы продолжить.",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
@@ -1477,7 +1477,7 @@ def build_router(
             )
         elif order["status"] == "paid":
             await message.answer(
-                "ЮKassa подтвердила тестовую оплату. Проверьте доступ в разделе «Моя подписка».",
+                "ЮKassa подтвердила оплату. Проверьте доступ в разделе «Моя подписка».",
                 reply_markup=keyboard(("Моя подписка", "subscription")),
             )
         elif order["status"] == "canceled":
@@ -1599,15 +1599,11 @@ def build_router(
         )
 
     async def send_config(message: Message, user_id: int, *, qr: bool) -> None:
-        encrypted = await store.active_config(user_id) if cipher is not None else None
-        config = b""
-        if cipher is not None and encrypted is not None:
-            try:
-                config = cipher.decrypt(encrypted)
-            except InvalidToken:
-                pass
-        if not (8 < len(config) <= 1024 and config.startswith(b"vless://")
-                and all(33 <= byte <= 126 for byte in config)):
+        config = (
+            decrypt_vless_config(cipher, await store.active_config(user_id))
+            if cipher is not None else None
+        )
+        if config is None:
             await message.answer(
                 "Конфигурация сейчас недоступна. Проверьте статус подписки. "
                 "Если она активна и файл по-прежнему не открывается, напишите в поддержку.",
@@ -1616,7 +1612,7 @@ def build_router(
             )
             return
         if qr:
-            data = await asyncio.to_thread(qr_png, config)
+            data = await asyncio.to_thread(qr_png, config.encode("ascii"))
             await message.answer_photo(
                 BufferedInputFile(data, filename="vpn.png"), protect_content=True,
                 caption="Откройте этот код на одном устройстве и отсканируйте "
@@ -1624,7 +1620,7 @@ def build_router(
             )
         else:
             await message.answer_document(
-                BufferedInputFile(config, filename="vpn.txt"), protect_content=True,
+                BufferedInputFile(config.encode("ascii"), filename="vpn.txt"), protect_content=True,
                 caption="Откройте файл, скопируйте ссылку целиком и добавьте её "
                         "в VPN-приложение. Храните ключ у себя.",
             )
