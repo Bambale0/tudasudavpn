@@ -17,9 +17,9 @@ YooKassa-hosted checkout. The browser does not supply a trusted identity,
 price or return URL. Order status comes from the payment service, never from
 the browser's return URL.
 
-On the isolated staging bot, set `BOT_YOOKASSA_ADMIN_TEST=1` alongside the
+On the isolated staging bot, set `BOT_YOOKASSA_TEST=1` alongside the
 test shop settings to exercise RUB checkout without the storefront. Test buttons
-appear in the private catalog for allowlisted administrators. Selecting a tariff
+appear in the private catalog for any user. Selecting a tariff
 creates a test order and returns a button opening the hosted YooKassa form. The
 same button on the same catalog message retries the same order. Open a new
 catalog to start another test order. Keep the existing payment and fulfillment

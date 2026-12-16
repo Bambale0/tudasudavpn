@@ -1375,7 +1375,7 @@ def build_router(
             return
         await show_customer(message, user_id)
 
-    async def show_plans(message: Message, page: int, *, admin: bool, user_id: int) -> None:
+    async def show_plans(message: Message, page: int, *, admin: bool) -> None:
         plans = await store.list_plans(
             page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=admin, rub_only=not admin,
         )
@@ -1402,10 +1402,7 @@ def build_router(
         body = "\n".join(lines) or empty
         prefix = "admin:catalog" if admin else "catalog"
         buttons = []
-        can_test = test_billing is not None and can_admin(
-            user_id, message.chat.type, settings.admin_ids,
-        )
-        if not admin and can_test and lines:
+        if not admin and test_billing is not None and lines:
             guide = "Выберите тариф ниже. Бот подготовит ссылку тестовой оплаты через ЮKassa."
             buttons.extend(
                 (f"Тестовая оплата · {plan.name[:35]}", f"test_pay:{plan.id:x}:{plan.revision:x}")
@@ -1432,7 +1429,6 @@ def build_router(
         if (
             test_billing is None or not isinstance(message, Message)
             or not is_private(message, user_id)
-            or not can_admin(user_id, message.chat.type, settings.admin_ids)
         ):
             await callback.answer("Доступ запрещён.", show_alert=True)
             return
@@ -2008,9 +2004,7 @@ def build_router(
         elif action.startswith("admin:reviews:"):
             await show_reviews(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith(("catalog:", "admin:catalog:")):
-            await show_plans(
-                message, int(action.rsplit(":", 1)[1]), admin=admin_action, user_id=user_id,
-            )
+            await show_plans(message, int(action.rsplit(":", 1)[1]), admin=admin_action)
         elif action.startswith("admin:nodes:"):
             await show_nodes(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith("admin:node:"):
@@ -2376,7 +2370,7 @@ async def main() -> None:
     )
     test_billing = None
     try:
-        if os.environ.get("BOT_YOOKASSA_ADMIN_TEST") == "1":
+        if os.environ.get("BOT_YOOKASSA_TEST") == "1":
             test_billing = billing_from_env()
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
