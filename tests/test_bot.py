@@ -41,6 +41,7 @@ from tudasudavpn.operations import QUEUE_LABELS, Operations
 from tudasudavpn.payments import Billing, PaymentError, orders, outbox, refund_observations
 from tudasudavpn.promotions import promotions
 from tudasudavpn.referrals import referral_rule
+from tudasudavpn.subscription_links import SubscriptionLinks
 from tudasudavpn.support import Support, messages, tickets
 from tudasudavpn.trials import trial_rule, trials
 
@@ -111,10 +112,11 @@ class Telegram:
         return [call.args[1] for call in self.api.await_args_list]
 
 
-def telegram(bot, store, cipher=None, *, test_billing=None):
+def telegram(bot, store, cipher=None, *, test_billing=None, subscription_links=None):
     dispatcher = Dispatcher()
     dispatcher.include_router(build_router(
-        Settings("unused", frozenset({ADMIN})), store, cipher, test_billing=test_billing,
+        Settings("unused", frozenset({ADMIN})), store, cipher,
+        subscription_links=subscription_links, test_billing=test_billing,
     ))
     api = AsyncMock(return_value=True)
     client = Telegram(bot, dispatcher, api)
@@ -356,6 +358,17 @@ def test_private_menu_with_postgres(database_url):
                 _, subscription = await client.send("vpn:subscription")
                 assert "Активна" in subscription.text
                 assert PROFILE_TITLE in subscription.text
+                assert subscription.reply_markup.inline_keyboard[0][0].callback_data == "vpn:config"
+                service = SubscriptionLinks(isolated, cipher, "https://vpn.example.invalid")
+                linked_client = telegram(bot, store, cipher, subscription_links=service)
+                _, linked = await linked_client.send("vpn:subscription")
+                assert linked.reply_markup.inline_keyboard[0][0].callback_data == "vpn:sub_link"
+                assert "Happ" in linked.text and "LOCAL" in linked.text
+                _, link_message = await linked_client.send("vpn:sub_link")
+                assert link_message.reply_markup.inline_keyboard[0][0].copy_text.text.startswith(
+                    "https://vpn.example.invalid/v1/subscriptions/",
+                )
+                client = telegram(bot, store, cipher)
                 _, key_message = await client.send("vpn:config")
                 assert isinstance(key_message, SendMessage)
                 assert key_message.protect_content is True
