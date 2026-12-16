@@ -320,7 +320,10 @@ def test_private_menu_with_postgres(database_url):
                     assert denied.text.startswith("Конфигурация сейчас недоступна.")
                     _, inactive = await client.send("vpn:subscription")
                     assert "Неактивна" in inactive.text
-                    assert len(inactive.reply_markup.inline_keyboard) == 1
+                    inactive_actions = inactive.reply_markup.inline_keyboard
+                    assert [row[0].callback_data for row in inactive_actions] == [
+                        "vpn:catalog:0", "vpn:support", "vpn:home",
+                    ]
         finally:
             try:
                 async with engine.begin() as connection:
