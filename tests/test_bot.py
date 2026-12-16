@@ -13,7 +13,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tudasudavpn.admin_drafts import drafts
-from tudasudavpn.bot import build_router
+from tudasudavpn.bot import build_router, keyboard, paired_rows
 from tudasudavpn.bot_store import (
     BotStore,
     Plan,
@@ -121,6 +121,23 @@ def telegram(bot, store, cipher=None, *, test_billing=None):
     api.side_effect = client.answer_api
     bot.session.make_request = api
     return client
+
+
+def test_menu_rows_keep_long_labels_and_pair_pagination():
+    short = ("Поддержка", "support")
+    long = ("Подключить любое другое устройство", "instructions")
+    assert paired_rows(short, long) == [(short,), (long,)]
+    markup = keyboard(
+        ("Пользователи", "admin:users:0"),
+        ("Назад", "admin:users:3"),
+        ("Далее", "admin:users:5"),
+        ("Админ-меню", "admin"),
+    )
+    assert [[button.callback_data for button in row] for row in markup.inline_keyboard] == [
+        ["vpn:admin:users:0"],
+        ["vpn:admin:users:3", "vpn:admin:users:5"],
+        ["vpn:admin"],
+    ]
 
 
 def test_staging_checkout_buttons_are_private_and_retry_the_same_order():
@@ -292,15 +309,20 @@ def test_private_menu_with_postgres(database_url):
                 await asyncio.gather(*(store.register(USER) for _ in range(6)))
                 home, = await client.send("/start")
                 assert isinstance(home, SendMessage)
-                assert [row[0].callback_data for row in home.reply_markup.inline_keyboard] == [
+                home_rows = home.reply_markup.inline_keyboard
+                assert [len(row) for row in home_rows] == [1, 2, 2, 1]
+                assert home_rows[0][0].style == "primary"
+                assert [button.callback_data for row in home_rows for button in row] == [
                     "vpn:catalog:0", "vpn:subscription", "vpn:instructions", "vpn:support",
                     "vpn:news", "vpn:faq",
                 ]
                 _, faq = await client.send("vpn:faq")
                 assert "Где взять ключ?" in faq.text
-                assert faq.reply_markup.inline_keyboard[2][0].callback_data == "vpn:support"
+                assert faq.reply_markup.inline_keyboard[1][1].callback_data == "vpn:support"
                 _, news = await client.send("vpn:news")
-                assert [row[0].callback_data for row in news.reply_markup.inline_keyboard] == [
+                news_rows = news.reply_markup.inline_keyboard
+                assert [len(row) for row in news_rows] == [2, 1]
+                assert [button.callback_data for row in news_rows for button in row] == [
                     "vpn:news:on", "vpn:news:off", "vpn:home",
                 ]
                 for action, expected in (("vpn:news:on", True), ("vpn:news:off", False)):
@@ -349,7 +371,10 @@ def test_private_menu_with_postgres(database_url):
                 assert forbidden.show_alert
 
                 admin, = await client.send("/admin", user=ADMIN)
-                assert admin.reply_markup.inline_keyboard is not None
+                admin_rows = admin.reply_markup.inline_keyboard
+                assert [len(row) for row in admin_rows] == [1, 2, 2, 2, 2, 2, 2, 2]
+                assert admin_rows[0][0].callback_data == "vpn:admin:overview"
+                assert admin_rows[0][0].style == "primary"
                 _, overview = await client.send("vpn:admin:overview", user=ADMIN)
                 assert "Пользователи: 2" in overview.text
                 assert "Опубликованные тарифы: 10" in overview.text
@@ -371,7 +396,7 @@ def test_private_menu_with_postgres(database_url):
                     _, inactive = await client.send("vpn:subscription")
                     assert "Неактивна" in inactive.text
                     inactive_actions = inactive.reply_markup.inline_keyboard
-                    assert [row[0].callback_data for row in inactive_actions] == [
+                    assert [b.callback_data for row in inactive_actions for b in row] == [
                         "vpn:catalog:0", "vpn:support", "vpn:home",
                     ]
         finally:

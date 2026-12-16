@@ -18,7 +18,7 @@ def key_message(
     inline_copy = len(key) <= COPY_TEXT_LIMIT
     if inline_copy:
         buttons = [[InlineKeyboardButton(
-            text="Скопировать ключ", copy_text=CopyTextButton(text=key),
+            text="Скопировать ключ", copy_text=CopyTextButton(text=key), style="primary",
         )], *buttons]
         formatted_key = f"<code>{escape(key)}</code>"
         instruction = "Нажмите «Скопировать ключ» и вставьте его в VPN-приложение."

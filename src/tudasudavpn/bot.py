@@ -67,19 +67,45 @@ PAGE_SIZE = 8
 
 
 def keyboard_rows(
-    *rows: tuple[tuple[str, str], ...], primary: str | None = None,
+    *rows: tuple[tuple[str, str], ...],
+    primary: str | None = None, danger: str | None = None,
 ) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text=label, callback_data=f"vpn:{action}",
-            style="primary" if action == primary else None,
+            style="danger" if action == danger else "primary" if action == primary else None,
         ) for label, action in row]
         for row in rows
     ])
 
 
-def keyboard(*buttons: tuple[str, str]) -> InlineKeyboardMarkup:
-    return keyboard_rows(*((button,) for button in buttons))
+def keyboard(
+    *buttons: tuple[str, str], primary: str | None = None, danger: str | None = None,
+) -> InlineKeyboardMarkup:
+    rows = []
+    for label, action in buttons:
+        button = label, action
+        if (
+            label in {"Далее", "Дальше", "Следующая страница"}
+            and rows and rows[-1][0][0] in {"Назад", "Предыдущая страница"}
+            and rows[-1][0][1].rsplit(":", 1)[0] == action.rsplit(":", 1)[0]
+        ):
+            previous = rows.pop()[0]
+            rows.append((previous, button))
+        else:
+            rows.append((button,))
+    return keyboard_rows(*rows, primary=primary, danger=danger)
+
+
+def paired_rows(*buttons: tuple[str, str]) -> list[tuple[tuple[str, str], ...]]:
+    rows = []
+    for index in range(0, len(buttons), 2):
+        pair = buttons[index:index + 2]
+        if any(len(label) > 22 for label, _ in pair):
+            rows.extend((button,) for button in pair)
+        else:
+            rows.append(pair)
+    return rows
 
 
 def guide_button(key: str) -> tuple[str, str]:
@@ -91,20 +117,26 @@ def guide_button(key: str) -> tuple[str, str]:
     return label, "guide:" + key.removeprefix("guide_")
 
 
-def guide_heading(text: str) -> list[MessageEntity] | None:
+def menu_heading(text: str) -> list[MessageEntity] | None:
     heading, separator, _ = text.partition("\n")
     if not separator or not heading.strip():
         return None
     return [MessageEntity(type="bold", offset=0, length=len(heading.encode("utf-16-le")) // 2)]
 
 
+async def answer_menu(message: Message, text: str, markup: InlineKeyboardMarkup) -> None:
+    await message.answer(
+        text, entities=menu_heading(text), reply_markup=markup, parse_mode=None,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
 HOME = ("Главное меню", "home")
 ADMIN_HOME = ("Админ-меню", "admin")
 ADMIN_INTRO = (
     "Управление tuda suda VPN\n\n"
-    "Начните со «Сводки», чтобы посмотреть состояние сервиса. В разделе «На проверке» "
-    "собраны операции, которые требуют внимания. Другие разделы помогут управлять "
-    "тарифами, пользователями, сообщениями и настройками VPN."
+    "В «Сводке» видны основные показатели. В «На проверке» — операции, "
+    "которые требуют внимания."
 )
 USER_BUTTONS = (
     ("Тарифы", "catalog:0"),
@@ -113,22 +145,16 @@ USER_BUTTONS = (
     ("Поддержка", "support"),
     ("Новости", "news"),
 )
-ADMIN_MENU = keyboard(
-    ("Сводка", "admin:overview"),
-    ("⚠️ На проверке", "admin:reviews:0"),
-    ("Очереди и задержки", "admin:queues"),
-    ("Управление тарифами", "admin:catalog:0"),
-    ("👥 Пользователи", "admin:users:0"),
-    ("VPN-серверы", "admin:nodes:0"),
-    ("Рассылки", "admin:broadcasts"),
-    ("Уведомления", "admin:notices"),
-    ("Пробный доступ", "admin:trial"),
-    ("Финансы", "admin:finance:day"),
-    ("Промокоды", "admin:promos"),
-    ("Партнёрская программа", "admin:referrals:0"),
-    ("Обращения", "admin:tickets:0"),
-    ("Редактор бота", "admin:content"),
-    HOME,
+ADMIN_MENU = keyboard_rows(
+    (("Сводка", "admin:overview"),),
+    (("На проверке", "admin:reviews:0"), ("Очереди", "admin:queues")),
+    (("Пользователи", "admin:users:0"), ("VPN-серверы", "admin:nodes:0")),
+    (("Тарифы", "admin:catalog:0"), ("Финансы", "admin:finance:day")),
+    (("Промокоды", "admin:promos"), ("Приглашения", "admin:referrals:0")),
+    (("Пробный доступ", "admin:trial"), ("Обращения", "admin:tickets:0")),
+    (("Рассылки", "admin:broadcasts"), ("Уведомления", "admin:notices")),
+    (("Редактор бота", "admin:content"), HOME),
+    primary="admin:overview",
 )
 
 
@@ -212,20 +238,18 @@ def build_router(
         if value_or(content, "faq") or "faq" not in content:
             buttons.append((value_or(content, "faq_button", "Частые вопросы"), "faq"))
         text = value_or(content, "welcome", WELCOME)
-        markup = keyboard(*buttons)
+        markup = keyboard_rows((buttons[0],), *paired_rows(*buttons[1:]), primary="catalog:0")
         if photo := value_or(content, "photo"):
             try:
                 await message.answer_photo(
-                    photo, caption=text, reply_markup=markup, parse_mode=None,
+                    photo, caption=text, caption_entities=menu_heading(text),
+                    reply_markup=markup, parse_mode=None,
                 )
                 return
             except TelegramBadRequest:
                 # Bot-specific file IDs can become unavailable if the bot changes.
                 pass
-        await message.answer(
-            text, reply_markup=markup, parse_mode=None,
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
+        await answer_menu(message, text, markup)
 
     @router.message(CommandStart())
     async def start(message: Message) -> None:
@@ -245,7 +269,7 @@ def build_router(
         if not can_admin(actor.id, message.chat.type, settings.admin_ids):
             await message.answer("Доступ запрещён.")
             return
-        await message.answer(ADMIN_INTRO, reply_markup=ADMIN_MENU)
+        await answer_menu(message, ADMIN_INTRO, ADMIN_MENU)
 
     async def show_referrals(message: Message, offset: int = 0):
         service = Referrals(store.engine)
@@ -279,7 +303,9 @@ def build_router(
         if len(rows) > PAGE_SIZE:
             buttons.append(("Далее", f"admin:referrals:{offset + PAGE_SIZE}"))
         buttons.append(ADMIN_HOME)
-        await message.answer("\n".join(lines), reply_markup=keyboard(*buttons))
+        await answer_menu(message, "\n".join(lines), keyboard(
+            *buttons, primary=f"admin:rf:{revision:x}:1",
+        ))
 
     @router.message(Command("ref_config"))
     async def configure_referrals(message: Message) -> None:
@@ -332,7 +358,7 @@ def build_router(
         if len(recent) > PAGE_SIZE:
             buttons.append(("Далее", f"admin:promos:{page + 1}"))
         buttons.append(ADMIN_HOME)
-        await message.answer("\n".join(lines), reply_markup=keyboard(*buttons), parse_mode=None)
+        await answer_menu(message, "\n".join(lines), keyboard(*buttons, primary="admin:promo_new"))
 
     async def show_notice(message: Message, kind: str):
         row = next((item for item in await Notices(store.engine).list_rules()
@@ -346,16 +372,17 @@ def build_router(
             template = "нет (содержание обращения не включается)"
         revision = row["revision"]
         target = 0 if row["enabled"] else 1
-        await message.answer(
+        await answer_menu(
+            message,
             f'{LABELS[kind]} · {state}\n\n{row["body"]}\n\n'
             f'Часы: {row["offset_hours"]}\nПеременные: {template}',
-            reply_markup=keyboard(
-                ("Изменить текст и время", f"admin:nt:{kind}:{revision:x}"),
-                ("Выключить" if row["enabled"] else "Включить",
-                 f"admin:ns:{kind}:{revision:x}:{target}"),
-                ("Уведомления", "admin:notices"), ADMIN_HOME,
+            keyboard_rows(
+                (("Изменить текст и время", f"admin:nt:{kind}:{revision:x}"),),
+                (("Выключить" if row["enabled"] else "Включить",
+                  f"admin:ns:{kind}:{revision:x}:{target}"),),
+                (("Уведомления", "admin:notices"), ADMIN_HOME),
+                primary=f"admin:nt:{kind}:{revision:x}",
             ),
-            parse_mode=None,
         )
 
     def broadcasts() -> Broadcasts:
@@ -454,14 +481,15 @@ def build_router(
             }
             fallback = defaults[key]
             current = value_or(rows, key, fallback)
-        await message.answer(
+        await answer_menu(
+            message,
             f"{CONTENT_LABELS[key]}\n\n{current}",
-            reply_markup=keyboard(
-                ("Изменить", f"admin:ce:{key}:{revision:x}"),
-                ("Сбросить", f"admin:cr:{key}:{revision:x}"),
-                ("Редактор бота", "admin:content"), ADMIN_HOME,
+            keyboard_rows(
+                (("Изменить", f"admin:ce:{key}:{revision:x}"),
+                 ("Сбросить", f"admin:cr:{key}:{revision:x}")),
+                (("Редактор бота", "admin:content"), ADMIN_HOME),
+                primary=f"admin:ce:{key}:{revision:x}",
             ),
-            parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
 
     async def show_trial_settings(message: Message):
@@ -476,10 +504,11 @@ def build_router(
             buttons.append(("Выключить", f"admin:tr:{revision:x}:0"))
         buttons.append(ADMIN_HOME)
         days = rule["duration_days"]
-        await message.answer(
+        await answer_menu(
+            message,
             f"Пробный доступ {state}.\nСрок: {days if days is not None else 'не задан'}\n\n"
             "Откройте настройки, чтобы выбрать тариф и число дней для новых заявок.",
-            reply_markup=keyboard(*buttons),
+            keyboard(*buttons, primary=f"admin:tr:{revision:x}:1"),
         )
 
     async def show_tickets(message: Message, user_id: int, offset: int, *, admin: bool) -> None:
@@ -504,7 +533,7 @@ def build_router(
                      if rows else "На этой странице пока нет обращений.")
             text = (f"Ваши обращения\n\n{intro}\n"
                     "Чтобы задать новый вопрос, нажмите «Создать обращение».")
-        await message.answer(text, reply_markup=keyboard(*buttons))
+        await answer_menu(message, text, keyboard(*buttons, primary="ticket_new"))
 
     async def show_ticket(
         message: Message, user_id: int, ticket_id: int, offset: int, *, admin: bool,
@@ -536,7 +565,11 @@ def build_router(
             else:
                 buttons.insert(0, ("Ответить", f"ticket_reply:{ticket_id:x}:{revision:x}"))
             buttons.insert(0, ("Закрыть", f"{prefix}tclose:{ticket_id}:{revision}"))
-        await message.answer("\n\n".join(lines), reply_markup=keyboard(*buttons), parse_mode=None)
+        await answer_menu(message, "\n\n".join(lines), keyboard(
+            *buttons, primary=next(
+                (action for label, action in buttons if label == "Ответить"), None,
+            ),
+        ))
 
     @router.message(Command("ticket", "ticket_add", "ticket_reply"))
     async def write_ticket(message: Message) -> None:
@@ -660,7 +693,8 @@ def build_router(
             buttons.append(("Отменить", f"admin:bcstop:{campaign_id.hex}"))
         buttons.extend([("Обновить", f"admin:bc:{campaign_id.hex}"),
                         ("Рассылки", "admin:broadcasts"), ADMIN_HOME])
-        await message.answer(
+        await answer_menu(
+            message,
             f"{state[row['status']]}\n{SEGMENTS[row['segment']]}\n"
             f"Аудитория: {sum(counts.values())}\n"
             f"Доставлено: {counts.get('sent', 0)}\n"
@@ -669,7 +703,10 @@ def build_router(
             f"Ошибка: {counts.get('failed', 0)}\n"
             f"Пропущено: {counts.get('skipped', 0)}\n"
             f"Не подтверждено: {counts.get('unknown', 0)}",
-            reply_markup=keyboard(*buttons),
+            keyboard(*buttons, primary=(
+                f"admin:bcgo:{campaign_id.hex}" if row["status"] == "draft"
+                else f"admin:bc:{campaign_id.hex}"
+            )),
         )
 
     @router.message(Command("broadcast"))
@@ -724,10 +761,11 @@ def build_router(
         if len(rows) > PAGE_SIZE:
             buttons.append(("Далее", f"admin:nodes:{page + 1}"))
         buttons.append(ADMIN_HOME)
-        await message.answer(
+        await answer_menu(
+            message,
             "VPN-серверы\n\nВыберите сервер, чтобы посмотреть его настройки и состояние."
             if rows else "Нет зарегистрированных VPN-серверов.",
-            reply_markup=keyboard(*buttons),
+            keyboard(*buttons),
         )
 
     async def show_node(message: Message, node_id: UUID) -> None:
@@ -738,7 +776,8 @@ def build_router(
         capacity = card.capacity if card.capacity is not None else "не задана"
         active = card.active_keys if card.active_keys is not None else "недоступно"
         mode = "Обслуживание" if card.maintenance else "Приём новых ключей"
-        await message.answer(
+        await answer_menu(
+            message,
             f"{card.label or 'VPN-сервер'}\nID: {card.id}\n"
             f"Связь: {health_labels[card.health(node_freshness)]}\n"
             f"Контур: {'тестовый' if card.test else 'не тестовый'}\n"
@@ -747,12 +786,13 @@ def build_router(
             f"Версия узла: {card.applied}/{card.desired}\n\n"
             f"{metrics_text(card, node_freshness)}\n\n"
             "Вместимость — число ключей, не число подключений.",
-            reply_markup=keyboard(
-                ("Возобновить приём" if card.maintenance else "Режим обслуживания",
-                 f"admin:nm:{card.id.hex}:{card.revision:x}"),
-                ("Настроить сервер", f"admin:ne:{card.id.hex}:{card.revision:x}"),
-                ("Обновить показатели", f"admin:node:{card.id.hex}"),
-                ("Серверы", "admin:nodes:0"), ADMIN_HOME,
+            keyboard_rows(
+                (("Возобновить приём" if card.maintenance else "Режим обслуживания",
+                  f"admin:nm:{card.id.hex}:{card.revision:x}"),),
+                (("Настроить сервер", f"admin:ne:{card.id.hex}:{card.revision:x}"),
+                 ("Обновить", f"admin:node:{card.id.hex}")),
+                (("Серверы", "admin:nodes:0"), ADMIN_HOME),
+                primary=f"admin:node:{card.id.hex}",
             ),
         )
 
@@ -904,11 +944,12 @@ def build_router(
             summary += "\nНовый тариф будет скрыт до публикации."
         customer = row["kind"] in CUSTOMER_DRAFTS
         prefix = "ticket_d" if customer else "admin:d"
-        await message.answer(
-            f"Проверьте изменения:\n\n{summary}", parse_mode=None,
-            reply_markup=keyboard(
+        await answer_menu(
+            message, f"Проверьте изменения\n\n{summary}",
+            keyboard(
                 ("Отправить" if customer else "Сохранить", f"{prefix}save:{row['id'].hex}"),
                 ("Отмена", f"{prefix}cancel:{row['id'].hex}"),
+                primary=f"{prefix}save:{row['id'].hex}",
             ),
         )
 
@@ -1213,16 +1254,17 @@ def build_router(
 
     async def show_queues(message: Message) -> None:
         rows = await Operations(store.engine).queues()
-        await message.answer(
+        await answer_menu(
+            message,
             "Очереди и задержки\n\n" + "\n\n".join(queue_text(row) for row in rows) +
             "\n\n«По расписанию» показывает операции, для которых уже наступил срок попытки. "
             "«Начато» показывает подготовленную выдачу или начатую отправку. "
             "По возрасту старейшей записи можно увидеть, как долго ждёт заявка.",
-            reply_markup=keyboard(
-                ("Обновить", "admin:queues"), ("На проверке", "admin:reviews:0"),
-                ("VPN-серверы", "admin:nodes:0"), ADMIN_HOME,
+            keyboard_rows(
+                (("Обновить", "admin:queues"),),
+                (("На проверке", "admin:reviews:0"), ("VPN-серверы", "admin:nodes:0")),
+                (ADMIN_HOME,), primary="admin:queues",
             ),
-            parse_mode=None,
         )
 
     async def show_reviews(message: Message, page: int) -> None:
@@ -1246,7 +1288,9 @@ def build_router(
         if len(rows) > PAGE_SIZE:
             buttons.append(("Далее", f"admin:reviews:{page + 1}"))
         buttons.extend([("Обновить", f"admin:reviews:{page}"), ADMIN_HOME])
-        await message.answer("\n".join(lines), reply_markup=keyboard(*buttons), parse_mode=None)
+        await answer_menu(message, "\n".join(lines), keyboard(
+            *buttons, primary=f"admin:reviews:{page}",
+        ))
 
     async def show_customers(message: Message, page: int) -> None:
         rows = await customer_admin().list_users(page * PAGE_SIZE, PAGE_SIZE + 1)
@@ -1259,10 +1303,11 @@ def build_router(
         if len(rows) > PAGE_SIZE:
             buttons.append(("Далее", f"admin:users:{page + 1}"))
         buttons.extend([("🔎 Найти пользователя", "admin:find"), ADMIN_HOME])
-        await message.answer(
+        await answer_menu(
+            message,
             "Пользователи\n\nВыберите карточку, чтобы посмотреть подписку и статус доступа."
             if rows else "На странице нет пользователей. Можно поискать по Telegram ID.",
-            reply_markup=keyboard(*buttons),
+            keyboard(*buttons, primary="admin:find"),
         )
 
     async def show_customer(message: Message, user_id: int) -> None:
@@ -1319,8 +1364,14 @@ def build_router(
         if not user.blocked and not card.pending_revocation:
             label = "Выдать новый доступ" if card.revoked else "Выдать / продлить"
             buttons.append((label, f"admin:grant:{user.id}"))
-        buttons.extend([("Пользователи", "admin:users:0"), ADMIN_HOME])
-        await message.answer("\n".join(lines), reply_markup=keyboard(*buttons))
+        await answer_menu(
+            message, "\n".join(lines),
+            keyboard_rows(
+                *((button,) for button in buttons),
+                (("Пользователи", "admin:users:0"), ADMIN_HOME),
+                primary=f"admin:grant:{user.id}",
+            ),
+        )
 
     async def grant_plans(message: Message, row, page: int):
         published_only = row["kind"] in {"ref_rule", "trial_rule"}
@@ -1343,19 +1394,20 @@ def build_router(
             title = "Выберите опубликованный тариф для пробного доступа."
         else:
             title = f"Выберите тариф для пользователя {row['data']['target']}."
-        await message.answer(
-            title if plans else "Нет доступных тарифов на этой странице.",
-            reply_markup=keyboard(*buttons),
-        )
+        await answer_menu(message, "Выбор тарифа\n\n" + (
+            title if plans else "Нет доступных тарифов на этой странице."
+        ), keyboard(*buttons))
 
     async def grant_preview(message: Message, request):
-        await message.answer(
+        await answer_menu(
+            message,
             f"Тестовая ручная выдача: {request['plan_name']}\n"
             f"Пользователь: {request['user_id']}\nДобавить дней: {request['duration_days']}\n"
             "Оплата не создаётся. Активация после подтверждения VPN-сервера.",
-            reply_markup=keyboard(
+            keyboard(
                 ("Подтвердить", f"admin:grantok:{request['id'].hex}"),
                 ("Отмена", f"admin:grantcancel:{request['id'].hex}"),
+                primary=f"admin:grantok:{request['id'].hex}",
             ),
         )
 
@@ -1446,8 +1498,10 @@ def build_router(
         if len(plans) > PAGE_SIZE:
             buttons.append(("Следующая страница", f"{prefix}:{page + 1}"))
         buttons.append(ADMIN_HOME if admin else HOME)
-        await message.answer(f"{title}\n\n{body}\n\n{guide}",
-                             reply_markup=keyboard(*buttons))
+        await answer_menu(
+            message, f"{title}\n\n{body}\n\n{guide}",
+            keyboard(*buttons, primary="admin:new" if admin else None),
+        )
 
     @router.callback_query(F.data.regexp(r"\Avpn:test_pay:[0-9a-f]{1,16}:[0-9a-f]{1,16}\Z"))
     async def test_payment(callback: CallbackQuery) -> None:
@@ -1493,12 +1547,15 @@ def build_router(
             )
             return
         if order["status"] == "pending" and order["checkout_url"]:
+            text = (f"Заказ готов к оплате\n\n{order['plan_name']} · "
+                    f"{rub_text(order['amount_kopecks'])} ₽\n"
+                    "Откройте страницу ЮKassa, чтобы продолжить.")
             await message.answer(
-                f"Заказ готов к оплате\n\n{order['plan_name']} · "
-                f"{rub_text(order['amount_kopecks'])} ₽\n"
-                "Откройте страницу ЮKassa, чтобы продолжить.",
+                text, entities=menu_heading(text),
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="Открыть ЮKassa", url=order["checkout_url"]),
+                    InlineKeyboardButton(
+                        text="Открыть ЮKassa", url=order["checkout_url"], style="primary",
+                    ),
                 ]]),
                 parse_mode=None, protect_content=True,
             )
@@ -1522,17 +1579,18 @@ def build_router(
         rub = plan.price_kopecks
         rub_label = "не задана" if rub is None else f"{rub // 100}.{rub % 100:02d} ₽"
         target = 0 if plan.published else 1
-        await message.answer(
+        await answer_menu(
+            message,
             f"Тариф #{plan.id}\n{plan.name}\n{plan.duration_days} дн. · {plan.price_stars} ⭐\n"
             f"Статус: {visible}\n\n"
             f"Цена для сайта: {rub_label}",
-            reply_markup=keyboard(
-                ("Редактировать тариф", f"admin:pe:{plan.id}:{plan.revision}"),
-                ("Изменить цену ₽", f"admin:pr:{plan.id}:{plan.revision}"),
-                ("Скрыть" if plan.published else "Опубликовать",
-                 f"admin:vis:{plan.id}:{plan.revision}:{target}"),
-                ("Все тарифы", "admin:catalog:0"),
-                ADMIN_HOME,
+            keyboard_rows(
+                (("Редактировать тариф", f"admin:pe:{plan.id}:{plan.revision}"),
+                 ("Изменить цену ₽", f"admin:pr:{plan.id}:{plan.revision}")),
+                (("Скрыть" if plan.published else "Опубликовать",
+                  f"admin:vis:{plan.id}:{plan.revision}:{target}"),),
+                (("Все тарифы", "admin:catalog:0"), ADMIN_HOME),
+                primary=f"admin:pe:{plan.id}:{plan.revision}",
             ),
         )
 
@@ -1591,8 +1649,9 @@ def build_router(
                 "посмотреть варианты доступа. Если вы уже оплатили заказ, проверьте "
                 "его статус на сайте и убедитесь, что вошли с этого аккаунта Telegram."
             )
-            await message.answer(text, reply_markup=keyboard(
-                ("Посмотреть тарифы", "catalog:0"), ("Поддержка", "support"), HOME,
+            await answer_menu(message, text, keyboard_rows(
+                (("Посмотреть тарифы", "catalog:0"),),
+                (HOME, ("Поддержка", "support")), primary="catalog:0",
             ))
             return
         expiry = subscription.expires_at.astimezone(timezone.utc)
@@ -1618,11 +1677,15 @@ def build_router(
                 notice += "\nНовый ключ ждёт подтверждения VPN-сервера."
             elif revision is not None:
                 buttons.insert(-1, ("Перевыпустить ключ", f"key_reissue:{revision}"))
-        await message.answer(
+        main_action = buttons[0]
+        await answer_menu(
+            message,
             f"Моя подписка\n\n{subscription.plan_name}\n"
             f"Статус: {status}\nДо {expiry:%d.%m.%Y %H:%M} UTC{notice}\n\n{guide}",
-            reply_markup=keyboard(*buttons),
-            parse_mode=None,
+            keyboard_rows(
+                (main_action,), *paired_rows(*buttons[1:-1]), (HOME,),
+                primary=main_action[1] if main_action[1] != "support" else None,
+            ),
         )
 
     async def send_config(message: Message, user_id: int, *, qr: bool) -> None:
@@ -1700,7 +1763,7 @@ def build_router(
         if action == "home":
             await show_home(message, user_id)
         elif action == "admin":
-            await message.answer(ADMIN_INTRO, reply_markup=ADMIN_MENU)
+            await answer_menu(message, ADMIN_INTRO, ADMIN_MENU)
         elif action == "referral":
             service = Referrals(store.engine)
             await store.register(user_id)
@@ -1717,7 +1780,7 @@ def build_router(
                          "оплаты и проверки его заказа. Здесь можно следить за статусом.")
             except ReferralConflict:
                 text += "\nНовые приглашения сейчас недоступны."
-            await message.answer(text, reply_markup=keyboard(HOME), parse_mode=None)
+            await answer_menu(message, text, keyboard(HOME))
         elif action.startswith("admin:referrals:"):
             await show_referrals(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith(("admin:refp:", "admin:refc:")):
@@ -1780,13 +1843,12 @@ def build_router(
             else:
                 await show_referrals(message)
         elif action == "admin:content":
-            await message.answer(
+            buttons = [(label, f"admin:content:{key}") for key, label in CONTENT_LABELS.items()]
+            await answer_menu(
+                message,
                 "Редактор бота\n\nВыберите экран, чтобы посмотреть текст или изменить его. "
                 "Здесь же можно заменить фото приветствия и названия кнопок.",
-                reply_markup=keyboard(
-                    *((label, f"admin:content:{key}") for key, label in CONTENT_LABELS.items()),
-                    ADMIN_HOME,
-                ),
+                keyboard_rows(*paired_rows(*buttons), (ADMIN_HOME,)),
             )
         elif action.startswith("admin:content:"):
             await show_content(message, action.rsplit(":", 1)[1])
@@ -1889,7 +1951,8 @@ def build_router(
                     protect_content=True,
                 )
                 return
-            await message.answer(
+            await answer_menu(
+                message,
                 f"Финансы тестового контура · {PERIOD_LABELS[period]}\n"
                 f"С {report.start:%d.%m.%Y %H:%M} по {report.end:%d.%m.%Y %H:%M} UTC\n\n"
                 f"Оплаты: {signed_rub(report.gross)} ₽ ({report.payments})\n"
@@ -1900,10 +1963,11 @@ def build_router(
                 f"Оплатили из новых пользователей: {report.converted} из {report.registrations}\n"
                 f"Повторно купили из покупателей прошлого периода: "
                 f"{report.returning_buyers} из {report.prior_buyers}",
-                reply_markup=keyboard(
-                    *((label, f"admin:finance:{key}") for key, label in PERIOD_LABELS.items()),
-                    ("Добавить расход", "admin:expense_new"),
-                    ("Экспорт CSV", f"admin:financecsv:{period}"), ADMIN_HOME,
+                keyboard_rows(
+                    tuple((label, f"admin:finance:{key}") for key, label in PERIOD_LABELS.items()),
+                    (("Добавить расход", "admin:expense_new"),
+                     ("Экспорт CSV", f"admin:financecsv:{period}")),
+                    (ADMIN_HOME,), primary=f"admin:finance:{period}",
                 ),
             )
         elif action == "trial":
@@ -1920,10 +1984,10 @@ def build_router(
             except TrialConflict:
                 text = ("Пробный доступ для этого аккаунта сейчас недоступен. "
                         "Если вы считаете, что это ошибка, напишите в поддержку.")
-            await message.answer(
-                text, reply_markup=keyboard(("Моя подписка", "subscription"),
-                                            ("Поддержка", "support"), HOME),
-            )
+            await answer_menu(message, text, keyboard_rows(
+                (("Моя подписка", "subscription"),),
+                (HOME, ("Поддержка", "support")), primary="subscription",
+            ))
         elif action == "admin:trial":
             await show_trial_settings(message)
         elif action.startswith("admin:tr:"):
@@ -1946,12 +2010,13 @@ def build_router(
             else:
                 await show_trial_settings(message)
         elif action == "news":
-            await message.answer(
+            await answer_menu(
+                message,
                 "Новости и предложения\n\n"
                 "Подпишитесь, если хотите получать новости сервиса и предложения в этом чате. "
                 "Изменить выбор можно здесь в любой момент.",
-                reply_markup=keyboard(("Подписаться", "news:on"),
-                                      ("Отписаться", "news:off"), HOME),
+                keyboard_rows((("Подписаться", "news:on"), ("Отписаться", "news:off")),
+                              (HOME,), primary="news:on"),
             )
         elif action in {"news:on", "news:off"}:
             enabled = action == "news:on"
@@ -1962,10 +2027,11 @@ def build_router(
         elif action == "admin:notices":
             choices = [(LABELS[row["kind"]], f'admin:notices:{row["kind"]}')
                        for row in await Notices(store.engine).list_rules()]
-            await message.answer(
+            await answer_menu(
+                message,
                 "Служебные уведомления\n\nВыберите событие, чтобы посмотреть сообщение "
                 "и настройки его отправки.",
-                reply_markup=keyboard(*choices, ADMIN_HOME),
+                keyboard_rows(*paired_rows(*choices), (ADMIN_HOME,)),
             )
         elif action.startswith("admin:notices:"):
             await show_notice(message, action.rsplit(":", 1)[1])
@@ -1990,14 +2056,15 @@ def build_router(
             recent = await broadcasts().recent(user_id)
             buttons = [(f"{item.segment} · {item.status}", f"admin:bc:{item.id.hex}")
                        for item in recent]
-            buttons = [
+            audiences = [
                 (f"➕ {label}", f"admin:bnew:{segment}") for segment, label in SEGMENTS.items()
-            ] + buttons
-            buttons.append(ADMIN_HOME)
-            await message.answer(
+            ]
+            await answer_menu(
+                message,
                 "Рассылки\nВыберите аудиторию новой рассылки.\n"
                 "Отправка только после подтверждения.",
-                reply_markup=keyboard(*buttons),
+                keyboard_rows(*paired_rows(*audiences), *((button,) for button in buttons),
+                              (ADMIN_HOME,)),
             )
         elif action.startswith(("admin:bc:", "admin:bcgo:", "admin:bcstop:")):
             _, mode, raw_id = action.split(":")
@@ -2013,11 +2080,13 @@ def build_router(
                                      reply_markup=keyboard(("Рассылки", "admin:broadcasts")))
         elif action == "admin:overview":
             overview = await store.overview()
-            await message.answer(
-                f"Пользователи: {overview.users}\n"
+            await answer_menu(
+                message,
+                f"Сводка\n\nПользователи: {overview.users}\n"
                 f"Опубликованные тарифы: {overview.published_plans}\n"
                 f"Активные подписки: {overview.active_subscriptions}",
-                reply_markup=keyboard(ADMIN_HOME),
+                keyboard_rows((("Очереди", "admin:queues"), ("VPN-серверы", "admin:nodes:0")),
+                              (ADMIN_HOME,)),
             )
         elif action == "admin:queues":
             await show_queues(message)
@@ -2150,11 +2219,14 @@ def build_router(
                     labels = {"block": "Заблокировать и отозвать ключ",
                               "unblock": "Разблокировать без восстановления ключа",
                               "revoke": "Отозвать ключ"}
+                    confirm = f"admin:commit:{target}:{revision}:{operation}"
                     await message.answer(
                         f"{labels[operation]} пользователя {target}?",
                         reply_markup=keyboard(
-                            ("Подтвердить", f"admin:commit:{target}:{revision}:{operation}"),
+                            ("Подтвердить", confirm),
                             ("Отмена", f"admin:user:{target}"),
+                            primary=confirm if operation == "unblock" else None,
+                            danger=confirm if operation in {"block", "revoke"} else None,
                         ),
                     )
                 else:
@@ -2267,8 +2339,11 @@ def build_router(
                 "Заменить ссылку подписки?\n\nПосле замены старая ссылка перестанет "
                 "обновлять профиль. Добавьте новую ссылку на каждом устройстве, "
                 "где используется подписка.",
-                reply_markup=keyboard(("Подтвердить", f"sub_link_confirm:{revision}"),
-                                      ("К подписке", "subscription")),
+                reply_markup=keyboard_rows(
+                    (("Заменить ссылку", f"sub_link_confirm:{revision}"),
+                     ("К подписке", "subscription")),
+                    danger=f"sub_link_confirm:{revision}",
+                ),
             )
         elif action == "sub_link" or action.startswith("sub_link_confirm:"):
             try:
@@ -2291,7 +2366,7 @@ def build_router(
                 "в VPN-приложение как подписку. Храните ссылку у себя. Если она попала "
                 "к другому человеку, замените её здесь.",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="Скопировать ссылку",
+                    [InlineKeyboardButton(text="Скопировать ссылку", style="primary",
                                           copy_text=CopyTextButton(text=link.url))],
                     *actions.inline_keyboard,
                 ]),
@@ -2303,8 +2378,10 @@ def build_router(
                 "Перевыпустить ключ?\n\nПосле замены старый ключ перестанет открывать "
                 "новые подключения. Когда новый ключ появится в подписке, добавьте его "
                 "на устройствах, где вы пользовались старым.",
-                reply_markup=keyboard(("Подтвердить", f"key_confirm:{revision}"),
-                                      ("К подписке", "subscription")),
+                reply_markup=keyboard_rows(
+                    (("Перевыпустить", f"key_confirm:{revision}"), ("К подписке", "subscription")),
+                    danger=f"key_confirm:{revision}",
+                ),
             )
         elif action.startswith("key_confirm:"):
             try:
@@ -2332,23 +2409,21 @@ def build_router(
             )
             if contact:
                 text += f"\n\nКонтакт поддержки\n{contact}"
-            await message.answer(
-                text, reply_markup=keyboard(("Создать обращение", "ticket_new"),
-                                            ("Мои обращения", "tickets:0"), HOME),
-                parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
+            await answer_menu(message, text, keyboard_rows(
+                (("Создать обращение", "ticket_new"),),
+                (HOME, ("Мои обращения", "tickets:0")), primary="ticket_new",
+            ))
         elif action == "instructions":
             rows = await Content(store.engine).read("instructions")
             text = value_or(rows, "instructions", INSTRUCTIONS)
-            await message.answer(
-                text, entities=guide_heading(text),
-                reply_markup=keyboard_rows(
+            await answer_menu(
+                message, text,
+                keyboard_rows(
                     *(tuple(guide_button(key) for key in row) for row in DEVICE_GUIDE_ROWS),
                     (("🔑 Моя подписка", "subscription"),),
                     (HOME, ("Помощь", "support")),
                     primary="subscription",
                 ),
-                parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
         elif action.startswith("guide:"):
             key = "guide_" + action.split(":", 1)[1]
@@ -2366,19 +2441,17 @@ def build_router(
             ])
             if key in ROUTER_GUIDES:
                 button_rows.insert(-1, (("‹ Все роутеры", "guide:router"),))
-            await message.answer(
-                text, entities=guide_heading(text),
-                reply_markup=keyboard_rows(*button_rows, primary="config"),
-                parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
+            await answer_menu(message, text, keyboard_rows(*button_rows, primary="config"))
         elif action == "faq":
             rows = await Content(store.engine).read("faq")
-            await message.answer(
+            await answer_menu(
+                message,
                 value_or(rows, "faq", FAQ),
-                reply_markup=keyboard(("Моя подписка", "subscription"),
-                                      ("Как подключиться", "instructions"),
-                                      ("Поддержка", "support"), HOME),
-                parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
+                keyboard_rows(
+                    (("Как подключиться", "instructions"),),
+                    (("Моя подписка", "subscription"), ("Поддержка", "support")),
+                    (HOME,), primary="instructions",
+                ),
             )
 
     return router
