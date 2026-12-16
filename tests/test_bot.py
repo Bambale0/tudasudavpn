@@ -28,8 +28,8 @@ from tudasudavpn.bot_store import (
     users,
 )
 from tudasudavpn.broadcasts import campaigns, recipients
-from tudasudavpn.config import Settings
-from tudasudavpn.content import Content, content_items
+from tudasudavpn.config import Settings, branded_vless_uri
+from tudasudavpn.content import PROFILE_TITLE, Content, content_items
 from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.control_store import nodes, settings_events
 from tudasudavpn.device_guides import DEVICE_GUIDES, GUIDES, ROUTER_GUIDES
@@ -355,16 +355,19 @@ def test_private_menu_with_postgres(database_url):
 
                 _, subscription = await client.send("vpn:subscription")
                 assert "Активна" in subscription.text
+                assert PROFILE_TITLE in subscription.text
                 _, key_message = await client.send("vpn:config")
                 assert isinstance(key_message, SendMessage)
                 assert key_message.protect_content is True
                 assert config.decode("ascii") in key_message.text
                 assert key_message.reply_markup.inline_keyboard[0][0].copy_text.text == (
-                    config.decode("ascii")
+                    branded_vless_uri(config.decode("ascii"), PROFILE_TITLE)
                 )
+                assert PROFILE_TITLE in key_message.text
                 _, photo = await client.send("vpn:qr")
                 assert isinstance(photo, SendPhoto)
                 assert photo.photo.data.startswith(b"\x89PNG") and photo.protect_content
+                assert PROFILE_TITLE in photo.caption
                 _, denied = await client.send("vpn:config", user=SECOND_USER)
                 assert denied.text.startswith("Конфигурация сейчас недоступна.")
                 forbidden, = await client.send("vpn:qr", chat_type="group", chat_id=-1)

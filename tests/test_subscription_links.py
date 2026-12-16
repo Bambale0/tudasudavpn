@@ -2,7 +2,7 @@ import asyncio
 import base64
 import os
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -12,6 +12,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tudasudavpn.bot_store import metadata, subscriptions, users
+from tudasudavpn.content import PROFILE_TITLE, Content
 from tudasudavpn.subscription_links import LinkConflict, SubscriptionLinks, create_app, links
 
 
@@ -28,7 +29,7 @@ def test_stable_link_reissue_expiry_rotation_and_block():
         origin = "https://vpn.example.invalid"
         service = SubscriptionLinks(isolated, Fernet(Fernet.generate_key()), origin)
         app = create_app(isolated, config_cipher)
-        current = b"vless://synthetic-one@vpn.example.invalid:443"
+        current = b"vless://synthetic-one@vpn.example.invalid:443?security=reality#Old"
         replacement = b"vless://synthetic-two@vpn.example.invalid:443"
         expiry = datetime.now(timezone.utc) + timedelta(days=1)
         try:
@@ -56,7 +57,12 @@ def test_stable_link_reissue_expiry_rotation_and_block():
                 response = await client.get(first.url)
                 assert response.status_code == 200
                 assert "no-store" in response.headers["cache-control"]
-                assert base64.b64decode(response.content) == current + b"\n"
+                uri = base64.b64decode(response.content).decode("ascii").strip()
+                assert uri.partition("#")[0] == current.decode().partition("#")[0]
+                assert unquote(urlsplit(uri).fragment) == PROFILE_TITLE
+                assert response.headers["profile-title"].startswith("base64:")
+                title = base64.b64decode(response.headers["profile-title"][7:]).decode()
+                assert title == PROFILE_TITLE
                 async with isolated.begin() as db:
                     await db.execute(subscriptions.update().values(encrypted_config=None))
                 assert (await client.get(first.url)).status_code == 404
@@ -66,7 +72,20 @@ def test_stable_link_reissue_expiry_rotation_and_block():
                         expires_at=expiry + timedelta(days=30),
                     ))
                 response = await client.get(first.url)
-                assert base64.b64decode(response.content) == replacement + b"\n"
+                uri = base64.b64decode(response.content).decode("ascii").strip()
+                assert uri.partition("#")[0] == replacement.decode()
+                assert unquote(urlsplit(uri).fragment) == PROFILE_TITLE
+                # The same link and key retain their identity when display copy changes.
+                await Content(isolated).set(999, "profile_title", 0, "New title 🇩🇪")
+                response = await client.get(first.url)
+                uri = base64.b64decode(response.content).decode("ascii").strip()
+                assert uri.partition("#")[0] == replacement.decode()
+                assert unquote(urlsplit(uri).fragment) == "New title 🇩🇪"
+                assert base64.b64decode(response.headers["profile-title"][7:]).decode() == (
+                    "New title 🇩🇪"
+                )
+                await Content(isolated).set(999, "profile_title", 1, None)
+                assert await Content(isolated).profile_title() == PROFILE_TITLE
                 rotated = await service.get_or_issue(101, rotate_revision=first.revision)
                 assert rotated.url != first.url
                 with pytest.raises(LinkConflict):

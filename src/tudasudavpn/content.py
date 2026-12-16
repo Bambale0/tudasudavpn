@@ -7,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from tudasudavpn.bot_store import metadata
 from tudasudavpn.device_guides import GUIDES
 
+PROFILE_TITLE = "tuda suda VPN · 🇩🇪 Германия"
+
 WELCOME = (
     "tuda suda VPN\n\n"
     "Выберите тариф или откройте свою подписку, чтобы получить ключ. "
@@ -35,6 +37,7 @@ FAQ = (
 )
 LABELS = {
     "welcome": "Приветствие", "photo": "Фото приветствия",
+    "profile_title": "Название VPN-профиля и страна",
     "instructions": "Инструкция", "faq": "Частые вопросы",
     "catalog_button": "Кнопка «Тарифы»", "subscription_button": "Кнопка «Моя подписка»",
     "instructions_button": "Кнопка «Как подключиться»", "support_button": "Кнопка «Поддержка»",
@@ -82,6 +85,9 @@ class Content:
         async with self.engine.connect() as db:
             rows = await db.execute(sa.select(content_items).where(content_items.c.key.in_(keys)))
             return {row["key"]: row for row in rows.mappings()}
+
+    async def profile_title(self) -> str:
+        return value_or(await self.read("profile_title"), "profile_title", PROFILE_TITLE)
 
     async def set(
         self, actor: int, key: str, revision: int, value: str | None, *, photo: bool = False,

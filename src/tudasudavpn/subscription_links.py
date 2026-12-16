@@ -15,6 +15,8 @@ from fastapi import FastAPI, Response
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from tudasudavpn.bot_store import active_subscription, metadata, subscriptions, users
+from tudasudavpn.config import branded_vless_uri, decrypt_vless_config
+from tudasudavpn.content import Content
 from tudasudavpn.payments import https_url
 
 links = sa.Table(
@@ -126,15 +128,15 @@ def create_app(engine: AsyncEngine, config_cipher: Fernet) -> FastAPI:
                     links.c.token_digest == sha256(token.encode("ascii")).digest(),
                     active_subscription(),
                 ))
-            if encrypted is not None:
-                try:
-                    uri = config_cipher.decrypt(bytes(encrypted))
-                except InvalidToken:
-                    uri = b""
-                if (8 < len(uri) <= 1024 and uri.startswith(b"vless://")
-                        and all(33 <= value <= 126 for value in uri)):
-                    return Response(base64.b64encode(uri + b"\n"), media_type="text/plain",
-                                    headers=RESPONSE_HEADERS)
+            uri = decrypt_vless_config(config_cipher, encrypted)
+            if uri is not None:
+                title = await Content(engine).profile_title()
+                branded = branded_vless_uri(uri, title).encode("ascii")
+                header = "base64:" + base64.b64encode(title.encode("utf-8")).decode("ascii")
+                return Response(
+                    base64.b64encode(branded + b"\n"), media_type="text/plain",
+                    headers={**RESPONSE_HEADERS, "profile-title": header},
+                )
         return Response(status_code=404, headers=RESPONSE_HEADERS)
 
     return app
