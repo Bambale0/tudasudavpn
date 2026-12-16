@@ -147,6 +147,35 @@ def test_webhook_claim_not_authoritative(setup):
     assert billing.order(order_id)["status"] == "paid"
 
 
+def test_fresh_pending_orders_poll_soon_without_retrying_provider_failures_early(setup):
+    billing, gateway, order_id, _ = setup
+    before = datetime.now(timezone.utc)
+    assert billing.run_due() == 1
+    fresh = billing.order(order_id)
+    assert fresh["status"] == "pending"
+    assert timedelta(seconds=15) <= fresh["next_check"] - before < timedelta(seconds=30)
+    assert billing.run_due() == 0
+
+    with billing.engine.begin() as db:
+        db.execute(orders.update().where(orders.c.id == order_id).values(next_check=sa.func.now()))
+    gateway.test = False
+    assert billing.run_due() == 1
+    after_failure = billing.order(order_id)
+    assert after_failure["status"] == "pending"
+    assert after_failure["next_check"] > datetime.now(timezone.utc) + timedelta(minutes=4)
+    assert billing.run_due() == 0
+
+    gateway.test = True
+    with billing.engine.begin() as db:
+        db.execute(orders.update().where(orders.c.id == order_id).values(
+            created_at=datetime.now(timezone.utc) - timedelta(minutes=16),
+            next_check=sa.func.now(),
+        ))
+    assert billing.run_due() == 1
+    assert billing.order(order_id)["next_check"] > datetime.now(timezone.utc) + timedelta(minutes=4)
+    assert gateway.keys == [str(order_id)]
+
+
 def test_old_unknown_charge_not_recreated(setup):
     billing, gateway, order_id, _ = setup
     with billing.engine.begin() as db:

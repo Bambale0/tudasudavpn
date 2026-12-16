@@ -355,7 +355,11 @@ class Billing:
             elif payment.status == "waiting_for_capture":
                 values["status"] = "review"
             else:
-                values["status"] = "pending"
+                now = datetime.now(timezone.utc)
+                delay = (timedelta(seconds=15) if now - row["created_at"] < timedelta(minutes=15)
+                         else timedelta(minutes=5))
+                # Replace the worker lease only after a verified provider response.
+                values.update(status="pending", next_check=now + delay)
             db.execute(orders.update().where(orders.c.id == row["id"]).values(**values))
 
     def reconcile(self, order_id: UUID):
