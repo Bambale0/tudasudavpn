@@ -1,14 +1,14 @@
 import asyncio
 import os
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
 from aiogram import Bot, Dispatcher
-from aiogram.methods import AnswerCallbackQuery, SendDocument, SendMessage, SendPhoto
-from aiogram.types import ForceReply, Message, Update
+from aiogram.methods import AnswerCallbackQuery, GetMe, SendDocument, SendMessage, SendPhoto
+from aiogram.types import ForceReply, Message, Update, User
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -16,6 +16,7 @@ from tudasudavpn.admin_drafts import drafts
 from tudasudavpn.bot import build_router
 from tudasudavpn.bot_store import (
     BotStore,
+    Plan,
     PlanConflict,
     PlanTerms,
     key_reissues,
@@ -37,7 +38,7 @@ from tudasudavpn.fulfillment import metadata as assignment_metadata
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
 from tudasudavpn.notices import jobs, rules
 from tudasudavpn.operations import QUEUE_LABELS, Operations
-from tudasudavpn.payments import orders, outbox, refund_observations
+from tudasudavpn.payments import Billing, PaymentError, orders, outbox, refund_observations
 from tudasudavpn.promotions import promotions
 from tudasudavpn.referrals import referral_rule
 from tudasudavpn.support import Support, messages, tickets
@@ -56,6 +57,8 @@ class Telegram:
         self.prompt_id = 10000
 
     async def answer_api(self, bot, method, **kwargs):
+        if isinstance(method, GetMe):
+            return User(id=bot.id, is_bot=True, first_name="Test bot", username="synthetic_bot")
         if isinstance(method, SendMessage) and isinstance(method.reply_markup, ForceReply):
             self.prompt_id += 1
             return Message.model_validate({
@@ -108,14 +111,54 @@ class Telegram:
         return [call.args[1] for call in self.api.await_args_list]
 
 
-def telegram(bot, store, cipher=None):
+def telegram(bot, store, cipher=None, *, test_billing=None):
     dispatcher = Dispatcher()
-    dispatcher.include_router(build_router(Settings("unused", frozenset({ADMIN})), store, cipher))
+    dispatcher.include_router(build_router(
+        Settings("unused", frozenset({ADMIN})), store, cipher, test_billing=test_billing,
+    ))
     api = AsyncMock(return_value=True)
     client = Telegram(bot, dispatcher, api)
     api.side_effect = client.answer_api
     bot.session.make_request = api
     return client
+
+
+def test_staging_checkout_buttons_are_private_and_retry_the_same_order():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        store.list_plans.return_value = [Plan(
+            id=6, name="Базовая", duration_days=30, price_stars=1,
+            published=True, revision=2, price_kopecks=100_000,
+        )]
+        billing = Mock(spec=Billing)
+        order = {
+            "status": "pending", "checkout_url": "https://checkout.example.invalid/",
+            "plan_name": "Базовая", "amount_kopecks": 100_000,
+        }
+        billing.reconcile.side_effect = [PaymentError(), order, order]
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(bot, store, test_billing=billing)
+            _, public = await client.send("vpn:catalog:0")
+            assert public.reply_markup.inline_keyboard[0][0].callback_data == "vpn:home"
+            _, catalog = await client.send("vpn:catalog:0", user=ADMIN)
+            pay = catalog.reply_markup.inline_keyboard[0][0].callback_data
+            assert pay == "vpn:test_pay:6:2"
+            denied, = await client.send(pay)
+            assert denied.show_alert
+            denied, = await client.send(pay, user=ADMIN, chat_type="group", chat_id=-1)
+            assert denied.show_alert
+            billing.create_order.assert_not_called()
+            responses = await client.send(pay, user=ADMIN, message_id=10)
+            assert "ту же кнопку" in responses[-1].text
+            responses = await client.send(pay, user=ADMIN, message_id=10)
+            assert responses[-1].reply_markup.inline_keyboard[0][0].url == order["checkout_url"]
+            await client.send(pay, user=ADMIN, message_id=11)
+        first, retry, second = (call.args for call in billing.create_order.call_args_list)
+        assert first == retry
+        assert first[0] != second[0]
+        assert first[1:] == (ADMIN, 6, 2, "https://t.me/synthetic_bot")
+
+    asyncio.run(scenario())
 
 
 def test_admin_checks_every_entry_point():

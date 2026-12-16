@@ -1,8 +1,7 @@
 # YooKassa: isolated test payment backend
 
 YooKassa is the primary RUB provider for an independent website. In-Telegram
-digital sales remain subject to the Telegram Stars requirement. No Telegram
-payment links or purchases are enabled by this PR.
+digital sales remain subject to the Telegram Stars requirement.
 
 Configure a RUB price via the admin card's /plan_rub command (separate from
 Stars). The authenticated web service must resolve the customer identity on the
@@ -16,7 +15,15 @@ Run the independent storefront with
 It creates one order per signed purchase intent and sends the customer to the
 YooKassa-hosted checkout. The browser does not supply a trusted identity,
 price or return URL. Order status comes from the payment service, never from
-the browser's return URL. A Telegram bot contains no links to the RUB checkout.
+the browser's return URL.
+
+On the isolated staging bot, set `BOT_YOOKASSA_ADMIN_TEST=1` alongside the
+test shop settings to exercise RUB checkout without the storefront. Test buttons
+appear in the private catalog for allowlisted administrators. Selecting a tariff
+creates a test order and returns a button opening the hosted YooKassa form. The
+same button on the same catalog message retries the same order. Open a new
+catalog to start another test order. Keep the existing payment and fulfillment
+workers running to observe the test payment and provision staging access.
 
 Set `CHECKOUT_ORIGIN` to the public HTTPS origin and register its
 `/auth/telegram/callback` URL with BotFather. Put the Telegram Login client ID,
