@@ -55,3 +55,21 @@ Legacy commands remain available. Support reply notices use the existing queue.
 The finance panel also accepts dated RUB expenses through date, amount and
 description prompts, with a final preview and atomic idempotent recording.
 Customer drafts and expenses reuse the same expiring draft store.
+
+## Administrator dashboard
+
+Both /admin and the back/refresh button render the same dashboard. The six
+paired rows follow the approved layout; key management and masters reuse
+existing customer cards and guided actions. Settings contains the bot editor,
+trial and referral rules and notifications. Review and queue navigation is
+preserved. All routes retain the private-chat allowlist check.
+
+Counts are read from PostgreSQL, not the mockup. Active subscriptions use the
+existing access predicate; expired counts include elapsed non-revoked
+subscriptions. Revenue is verified gross RUB for the current UTC day and
+calendar month, before refunds, scoped to the selected payment mode. Full
+finance reports retain refund and expense details. The server count covers
+registered, authorized nodes of the selected mode and requires fresh contact
+and matching, freshly acknowledged revisions; it does not claim that a real
+VPN client has connected. The buttons request Telegram's success style;
+rendering and exact color depend on the Telegram client.
