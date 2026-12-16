@@ -40,6 +40,7 @@ from tudasudavpn.content import LABELS as CONTENT_LABELS
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
 from tudasudavpn.device_guides import DEVICE_GUIDES, GUIDES, ROUTER_GUIDES
 from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
+from tudasudavpn.key_message import key_message
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict, metrics_text
 from tudasudavpn.notices import LABELS, MAX_OFFSET_HOURS, NoticeConflict, Notices, validate_notice
@@ -1578,9 +1579,9 @@ def build_router(
         if not subscription.active:
             buttons.insert(0, ("Посмотреть тарифы", "catalog:0"))
         if subscription.active and subscription.has_config and cipher is not None:
-            guide = ("Скачайте файл с ключом или откройте QR-код. "
+            guide = ("Откройте и скопируйте ключ или воспользуйтесь QR-кодом. "
                      "Шаги для вашего устройства есть в разделе «Как подключиться».")
-            buttons = [("Скачать конфигурацию", "config"), ("Показать QR", "qr"),
+            buttons = [("Показать ключ", "config"), ("Показать QR", "qr"),
                        ("Как подключиться", "instructions"), HOME]
             if subscription_links is not None:
                 buttons.insert(-1, ("Ссылка подписки", "sub_link"))
@@ -1606,7 +1607,7 @@ def build_router(
         if config is None:
             await message.answer(
                 "Конфигурация сейчас недоступна. Проверьте статус подписки. "
-                "Если она активна и файл по-прежнему не открывается, напишите в поддержку.",
+                "Если подписка активна, а ключ не появился, напишите в поддержку.",
                 reply_markup=keyboard(("Моя подписка", "subscription"),
                                       ("Поддержка", "support"), HOME),
             )
@@ -1619,11 +1620,8 @@ def build_router(
                         "его в VPN-приложении на другом. Храните QR-код у себя.",
             )
         else:
-            await message.answer_document(
-                BufferedInputFile(config.encode("ascii"), filename="vpn.txt"), protect_content=True,
-                caption="Откройте файл, скопируйте ссылку целиком и добавьте её "
-                        "в VPN-приложение. Храните ключ у себя.",
-            )
+            buttons = keyboard(("Как подключиться", "instructions"), ("Показать QR", "qr"))
+            await message.answer(**key_message(config, "Подключение VPN", buttons.inline_keyboard))
 
     @router.callback_query(F.data.regexp(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|"

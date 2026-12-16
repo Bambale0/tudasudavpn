@@ -4,22 +4,17 @@ import asyncio
 import logging
 import os
 from datetime import timedelta
-from html import escape
 
 import sqlalchemy as sa
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import (
-    CopyTextButton,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    LinkPreviewOptions,
-)
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from tudasudavpn.bot_store import active_subscription, subscriptions, users
 from tudasudavpn.config import Settings, decrypt_vless_config
+from tudasudavpn.key_message import key_message
 from tudasudavpn.notices import Notices, jobs, notice_events, render_notice, rules
 
 log = logging.getLogger(__name__)
@@ -83,11 +78,13 @@ class NoticeWorker:
             ))
         status, wait = "unknown", 0
         try:
-            extra = {}
-            text = render_notice(body, job)
-            parse_mode = None
+            payload = {
+                "text": render_notice(body, job),
+                "parse_mode": None,
+                "link_preview_options": LinkPreviewOptions(is_disabled=True),
+            }
             if job["kind"] == "support_reply":
-                extra["reply_markup"] = InlineKeyboardMarkup(inline_keyboard=[[
+                payload["reply_markup"] = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="Мои обращения", callback_data="vpn:tickets:0"),
                 ]])
             elif job["kind"] == "ready":
@@ -100,24 +97,11 @@ class NoticeWorker:
                      InlineKeyboardButton(text="Моя подписка", callback_data="vpn:subscription")],
                 ]
                 if config is not None:
-                    parse_mode = "HTML"
-                    text = (f"{escape(text)}\n\nВаш ключ VPN\n<code>{escape(config)}</code>\n\n"
-                            "Добавьте ключ в VPN-приложение. Выберите своё устройство ниже, "
-                            "чтобы открыть инструкцию. Храните ключ у себя.")
-                    if len(config) <= 256:
-                        buttons.insert(0, [InlineKeyboardButton(
-                            text="Скопировать ключ", copy_text=CopyTextButton(text=config),
-                        )])
-                    else:
-                        buttons.insert(0, [InlineKeyboardButton(
-                            text="Скачать ключ", callback_data="vpn:config",
-                        )])
-                extra["protect_content"] = True
-                extra["reply_markup"] = InlineKeyboardMarkup(inline_keyboard=buttons)
-            await self.bot.send_message(
-                job["user_id"], text, parse_mode=parse_mode,
-                link_preview_options=LinkPreviewOptions(is_disabled=True), **extra,
-            )
+                    payload = key_message(config, payload["text"], buttons)
+                else:
+                    payload["reply_markup"] = InlineKeyboardMarkup(inline_keyboard=buttons)
+                    payload["protect_content"] = True
+            await self.bot.send_message(job["user_id"], payload.pop("text"), **payload)
             status = "sent"
         except TelegramRetryAfter as exc:
             wait = max(1, exc.retry_after)

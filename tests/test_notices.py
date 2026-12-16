@@ -11,10 +11,26 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from tudasudavpn import notice_worker
 from tudasudavpn.bot_store import metadata, plans, subscriptions, users
+from tudasudavpn.key_message import key_message
 from tudasudavpn.notice_worker import NoticeWorker
 from tudasudavpn.notices import KINDS, NoticeConflict, jobs, rules
 from tudasudavpn.payments import orders, outbox
 from tudasudavpn.support import Support, messages
+
+
+@pytest.mark.parametrize("size", [256, 257])
+def test_vpn_key_message_preserves_the_full_key_at_the_clipboard_limit(size):
+    key = "vless://" + "a" * (size - len("vless://"))
+    result = key_message(key, "VPN готов", [])
+    assert key in result["text"]
+    buttons = result["reply_markup"].inline_keyboard
+    if size == 256:
+        assert buttons[0][0].copy_text.text == key
+        assert result["protect_content"] is True
+    else:
+        assert "<pre>" in result["text"]
+        assert not buttons
+        assert result["protect_content"] is False
 
 
 def test_notice_worker_starts_with_environment_settings(monkeypatch):

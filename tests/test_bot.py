@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 import sqlalchemy as sa
 from aiogram import Bot, Dispatcher
-from aiogram.methods import AnswerCallbackQuery, GetMe, SendDocument, SendMessage, SendPhoto
+from aiogram.methods import AnswerCallbackQuery, GetMe, SendMessage, SendPhoto
 from aiogram.types import ForceReply, Message, Update, User
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -333,9 +333,13 @@ def test_private_menu_with_postgres(database_url):
 
                 _, subscription = await client.send("vpn:subscription")
                 assert "Активна" in subscription.text
-                _, download = await client.send("vpn:config")
-                assert isinstance(download, SendDocument)
-                assert download.document.data == config and download.protect_content
+                _, key_message = await client.send("vpn:config")
+                assert isinstance(key_message, SendMessage)
+                assert key_message.protect_content is True
+                assert config.decode("ascii") in key_message.text
+                assert key_message.reply_markup.inline_keyboard[0][0].copy_text.text == (
+                    config.decode("ascii")
+                )
                 _, photo = await client.send("vpn:qr")
                 assert isinstance(photo, SendPhoto)
                 assert photo.photo.data.startswith(b"\x89PNG") and photo.protect_content
