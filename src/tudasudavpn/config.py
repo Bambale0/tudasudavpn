@@ -1,6 +1,21 @@
 from dataclasses import dataclass, field
 from typing import Mapping
 
+from cryptography.fernet import Fernet, InvalidToken
+
+
+def decrypt_vless_config(cipher: Fernet, encrypted: bytes | None) -> str | None:
+    if encrypted is None:
+        return None
+    try:
+        config = cipher.decrypt(encrypted)
+    except InvalidToken:
+        return None
+    if (8 < len(config) <= 1024 and config.startswith(b"vless://")
+            and all(33 <= byte <= 126 for byte in config)):
+        return config.decode("ascii")
+    return None
+
 
 def parse_admin_ids(raw: str) -> frozenset[int]:
     if not raw.strip():

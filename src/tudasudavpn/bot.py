@@ -18,7 +18,7 @@ from aiogram.types import (
     LinkPreviewOptions,
     Message,
 )
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 from qrcode.image.pure import PyPNGImage
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from tudasudavpn.admin_drafts import AdminDrafts, DraftConflict
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
-from tudasudavpn.config import Settings, can_admin
+from tudasudavpn.config import Settings, can_admin, decrypt_vless_config
 from tudasudavpn.content import (
     FAQ,
     INSTRUCTIONS,
@@ -1599,15 +1599,11 @@ def build_router(
         )
 
     async def send_config(message: Message, user_id: int, *, qr: bool) -> None:
-        encrypted = await store.active_config(user_id) if cipher is not None else None
-        config = b""
-        if cipher is not None and encrypted is not None:
-            try:
-                config = cipher.decrypt(encrypted)
-            except InvalidToken:
-                pass
-        if not (8 < len(config) <= 1024 and config.startswith(b"vless://")
-                and all(33 <= byte <= 126 for byte in config)):
+        config = (
+            decrypt_vless_config(cipher, await store.active_config(user_id))
+            if cipher is not None else None
+        )
+        if config is None:
             await message.answer(
                 "Конфигурация сейчас недоступна. Проверьте статус подписки. "
                 "Если она активна и файл по-прежнему не открывается, напишите в поддержку.",
@@ -1616,7 +1612,7 @@ def build_router(
             )
             return
         if qr:
-            data = await asyncio.to_thread(qr_png, config)
+            data = await asyncio.to_thread(qr_png, config.encode("ascii"))
             await message.answer_photo(
                 BufferedInputFile(data, filename="vpn.png"), protect_content=True,
                 caption="Откройте этот код на одном устройстве и отсканируйте "
@@ -1624,7 +1620,7 @@ def build_router(
             )
         else:
             await message.answer_document(
-                BufferedInputFile(config, filename="vpn.txt"), protect_content=True,
+                BufferedInputFile(config.encode("ascii"), filename="vpn.txt"), protect_content=True,
                 caption="Откройте файл, скопируйте ссылку целиком и добавьте её "
                         "в VPN-приложение. Храните ключ у себя.",
             )

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tudasudavpn import notice_worker
@@ -43,7 +44,9 @@ def test_notice_delivery_observes_distinct_events_renewals_and_refunds():
         schema = f"notice_test_{uuid4().hex}"
         isolated = engine.execution_options(schema_translate_map={None: schema})
         bot = AsyncMock()
-        worker = NoticeWorker(isolated, bot)
+        cipher = Fernet(Fernet.generate_key())
+        key = "vless://synthetic@example.invalid:443?security=reality&type=tcp"
+        worker = NoticeWorker(isolated, bot, cipher)
         now = datetime.now(timezone.utc)
         paid_at = now - timedelta(minutes=5)
         active_expiry = now + timedelta(days=30)
@@ -64,8 +67,11 @@ def test_notice_delivery_observes_distinct_events_renewals_and_refunds():
                      "body": kind if kind == "support_reply" else kind + " {plan}"}
                     for kind in KINDS
                 ])
+                await db.execute(subscriptions.insert().values(
+                    user_id=101, plan_name="Example", expires_at=active_expiry,
+                    encrypted_config=cipher.encrypt(key.encode("ascii")),
+                ))
                 await db.execute(subscriptions.insert(), [
-                    {"user_id": 101, "plan_name": "Example", "expires_at": active_expiry},
                     {"user_id": 102, "plan_name": "Example", "expires_at": reminder_expiry},
                     {"user_id": 103, "plan_name": "Example", "expires_at": expiry},
                 ])
@@ -101,9 +107,17 @@ def test_notice_delivery_observes_distinct_events_renewals_and_refunds():
                                  .values(refunded_kopecks=10000))
             for _ in range(6):
                 await worker.deliver()
-            delivered = {call.args for call in bot.send_message.await_args_list}
-            assert delivered == {(101, "ready Example"), (101, "payment Example"),
-                                 (103, "expired Example")}
+            delivered = bot.send_message.await_args_list
+            ready, = (call for call in delivered if call.args[1].startswith("ready Example"))
+            assert ready.args[0] == 101
+            assert "<code>" + key.replace("&", "&amp;") + "</code>" in ready.args[1]
+            assert ready.kwargs["protect_content"] is True
+            ready_buttons = ready.kwargs["reply_markup"].inline_keyboard
+            assert ready_buttons[0][0].copy_text.text == key
+            assert any(row[0].callback_data == "vpn:instructions" for row in ready_buttons)
+            assert {call.args for call in delivered if call is not ready} == {
+                (101, "payment Example"), (103, "expired Example"),
+            }
             async with isolated.begin() as db:
                 assert await db.scalar(sa.select(sa.func.count()).select_from(jobs)
                                        .where(jobs.c.status == "skipped")) == 2
