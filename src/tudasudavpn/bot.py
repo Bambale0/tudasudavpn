@@ -45,7 +45,7 @@ from tudasudavpn.notices import LABELS, MAX_OFFSET_HOURS, NoticeConflict, Notice
 from tudasudavpn.operations import KINDS as REVIEW_KINDS
 from tudasudavpn.operations import REASONS as REVIEW_REASONS
 from tudasudavpn.operations import Operations, queue_text
-from tudasudavpn.payments import pending_fulfillment
+from tudasudavpn.payments import pending_fulfillment, rub_text
 from tudasudavpn.promotions import PromoTerms, Promotions, normalize_code
 from tudasudavpn.referrals import ReferralConflict, Referrals, parse_referral
 from tudasudavpn.reissues import ReissueConflict, Reissues
@@ -1344,10 +1344,14 @@ def build_router(
         await show_customer(message, user_id)
 
     async def show_plans(message: Message, page: int, *, admin: bool) -> None:
-        plans = await store.list_plans(page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=admin)
+        plans = await store.list_plans(
+            page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=admin, rub_only=not admin,
+        )
         lines = []
         for plan in plans[:PAGE_SIZE]:
-            line = f"{plan.name} · {plan.duration_days} дн. · {plan.price_stars} ⭐"
+            price = (f"{rub_text(plan.price_kopecks)} ₽" if plan.price_kopecks is not None
+                     else "цена в рублях не задана")
+            line = f"{plan.name} · {plan.duration_days} дн. · {price}"
             if admin:
                 line += " · " + ("виден" if plan.published else "скрыт")
             lines.append(line)

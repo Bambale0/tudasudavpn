@@ -232,8 +232,9 @@ def test_private_menu_with_postgres(database_url):
                 await connection.run_sync(metadata.create_all)
                 await connection.execute(plans.insert(), [
                     {"name": f"Тариф {i}", "price_stars": i + 1, "duration_days": 10,
-                     "published": i < 9}
-                    for i in range(10)
+                     "price_kopecks": 100000 * (i + 1) if i < 9 else None,
+                     "published": i != 9}
+                    for i in range(11)
                 ])
                 await connection.execute(
                     settings.insert().values(name="support_contact", value="@test_support"),
@@ -261,9 +262,11 @@ def test_private_menu_with_postgres(database_url):
                 await client.send("/start", user=SECOND_USER)
                 _, first = await client.send("vpn:catalog:0")
                 assert "Тариф 0" in first.text and "Тариф 8" not in first.text
+                assert "1000.00 ₽" in first.text and "⭐" not in first.text
                 assert first.reply_markup.inline_keyboard[0][0].callback_data == "vpn:catalog:1"
                 _, second = await client.send("vpn:catalog:1")
                 assert "Тариф 8" in second.text and "Тариф 9" not in second.text
+                assert "Тариф 10" not in second.text
                 _, support = await client.send("vpn:support")
                 assert support.text == "@test_support"
                 _, instructions = await client.send("vpn:instructions")
@@ -296,10 +299,10 @@ def test_private_menu_with_postgres(database_url):
                 assert admin.reply_markup.inline_keyboard is not None
                 _, overview = await client.send("vpn:admin:overview", user=ADMIN)
                 assert "Пользователи: 2" in overview.text
-                assert "Опубликованные тарифы: 9" in overview.text
+                assert "Опубликованные тарифы: 10" in overview.text
                 assert "Активные подписки: 1" in overview.text
                 _, catalog = await client.send("vpn:admin:catalog:1", user=ADMIN)
-                assert "Тариф 9 · 10 дн. · 10 ⭐ · скрыт" in catalog.text
+                assert "Тариф 9 · 10 дн. · цена в рублях не задана · скрыт" in catalog.text
 
                 for change in (
                     {"expires_at": expiry - timedelta(days=2)},
