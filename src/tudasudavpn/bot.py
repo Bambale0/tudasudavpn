@@ -54,6 +54,7 @@ from tudasudavpn.payments import (
     OrderConflict,
     PaymentError,
     billing_from_env,
+    payment_test_mode,
     pending_fulfillment,
     rub_text,
 )
@@ -216,6 +217,7 @@ def build_router(
     subscription_links: SubscriptionLinks | None = None,
     *,
     test_billing: Billing | None = None,
+    payment_test: bool = True,
 ) -> Router:
     router = Router()
     def customer_admin() -> CustomerAdmin:
@@ -233,7 +235,7 @@ def build_router(
         ]
         if rule is not None and rule["enabled"]:
             buttons.append(("Пробный доступ", "trial"))
-        referral_rule = await Referrals(store.engine).rule()
+        referral_rule = await Referrals(store.engine, test_mode=payment_test).rule()
         if referral_rule and referral_rule["enabled"] and user_id not in settings.admin_ids:
             buttons.append(("Пригласить друга", "referral"))
         if value_or(content, "faq") or "faq" not in content:
@@ -259,7 +261,7 @@ def build_router(
             args = (message.text or "").split(maxsplit=1)
             code = parse_referral(args[1]) if len(args) == 2 else None
             if code:
-                await Referrals(store.engine).register(actor.id, code, settings.admin_ids)
+                await Referrals(store.engine, test_mode=payment_test).register(actor.id, code, settings.admin_ids)
             await show_home(message, actor.id)
 
     @router.message(Command("admin"))
@@ -273,7 +275,7 @@ def build_router(
         await answer_menu(message, ADMIN_INTRO, ADMIN_MENU)
 
     async def show_referrals(message: Message, offset: int = 0):
-        service = Referrals(store.engine)
+        service = Referrals(store.engine, test_mode=payment_test)
         rule = await service.rule()
         revision = rule["revision"] if rule else 0
         invited, approved, delivered, refunded = await service.stats(None)
@@ -322,9 +324,9 @@ def build_router(
             if state == "on" and len(terms) == 3:
                 plan, days = map(positive_id, terms[:2])
                 hold = 0 if terms[2] == "0" else positive_id(terms[2])
-                await Referrals(store.engine).configure(actor.id, version, True, plan, days, hold)
+                await Referrals(store.engine, test_mode=payment_test).configure(actor.id, version, True, plan, days, hold)
             elif state == "off" and not terms:
-                await Referrals(store.engine).configure(actor.id, version, False)
+                await Referrals(store.engine, test_mode=payment_test).configure(actor.id, version, False)
             else:
                 raise ValueError
         except (ValueError, ReferralConflict):
@@ -617,7 +619,7 @@ def build_router(
         try:
             prefix, description = (message.text or "").split("|", 1)
             _, raw_date, raw_amount = prefix.split()
-            expense_id = await Finance(store.engine).record_expense(
+            expense_id = await Finance(store.engine, test_mode=payment_test).record_expense(
                 actor.id, message.message_id, date.fromisoformat(raw_date),
                 parse_rub(raw_amount), description,
             )
@@ -986,7 +988,7 @@ def build_router(
         if row["kind"] in CUSTOMER_DRAFTS:
             raise DraftConflict
         if row["kind"] == "expense":
-            expense_id = await Finance(store.engine).record_expense(
+            expense_id = await Finance(store.engine, test_mode=payment_test).record_expense(
                 actor, data["message_id"], date.fromisoformat(data["expense_date"]),
                 data["expense_amount"], data["expense_desc"], db=db,
             )
@@ -1021,7 +1023,7 @@ def build_router(
             )
             return "promos"
         if row["kind"] == "ref_rule":
-            await Referrals(store.engine).configure(
+            await Referrals(store.engine, test_mode=payment_test).configure(
                 actor, data["revision"], data["enabled"], data.get("plan_id"),
                 data.get("ref_days"), data.get("ref_hold"), db=db,
             )
@@ -1775,7 +1777,7 @@ def build_router(
         elif action == "admin":
             await answer_menu(message, ADMIN_INTRO, ADMIN_MENU)
         elif action == "referral":
-            service = Referrals(store.engine)
+            service = Referrals(store.engine, test_mode=payment_test)
             await store.register(user_id)
             invited, approved, delivered, _ = await service.stats(user_id)
             text = (f"Пригласить друга\n\nПриглашено: {invited}\nОдобрено бонусов: {approved}\n"
@@ -1806,7 +1808,7 @@ def build_router(
                 )
             else:
                 try:
-                    await Referrals(store.engine).approve(
+                    await Referrals(store.engine, test_mode=payment_test).approve(
                         user_id, int(raw_id), UUID(hex=raw_order), settings.admin_ids,
                     )
                     await message.answer(
@@ -1835,7 +1837,7 @@ def build_router(
         elif action.startswith("admin:rf:"):
             _, _, raw_revision, target = action.split(":")
             revision = int(raw_revision, 16)
-            rule = await Referrals(store.engine).rule()
+            rule = await Referrals(store.engine, test_mode=payment_test).rule()
             if revision != (rule["revision"] if rule else 0):
                 await message.answer("Настройки изменились. Откройте раздел заново.",
                                      reply_markup=keyboard(("Партнёрская программа",
@@ -1954,7 +1956,7 @@ def build_router(
                 await message.answer("Обращение недоступно или уже изменилось.")
         elif action.startswith(("admin:finance:", "admin:financecsv:")):
             period = action.rsplit(":", 1)[1]
-            report = await Finance(store.engine).report(period)
+            report = await Finance(store.engine, test_mode=payment_test).report(period)
             if action.startswith("admin:financecsv:"):
                 await message.answer_document(
                     BufferedInputFile(report.csv_bytes(), filename=f"finance-{period}.csv"),
@@ -1963,7 +1965,8 @@ def build_router(
                 return
             await answer_menu(
                 message,
-                f"Финансы тестового контура · {PERIOD_LABELS[period]}\n"
+                f"Финансы {'тестового' if payment_test else 'боевого'} контура · "
+                f"{PERIOD_LABELS[period]}\n"
                 f"С {report.start:%d.%m.%Y %H:%M} по {report.end:%d.%m.%Y %H:%M} UTC\n\n"
                 f"Оплаты: {signed_rub(report.gross)} ₽ ({report.payments})\n"
                 f"Возвраты: {signed_rub(report.refunds)} ₽\n"
@@ -2479,7 +2482,8 @@ async def main() -> None:
     )
     test_billing = None
     try:
-        if os.environ.get("BOT_YOOKASSA_TEST") == "1":
+        payment_test = payment_test_mode()
+        if payment_test and os.environ.get("BOT_YOOKASSA_TEST") == "1":
             test_billing = billing_from_env()
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
@@ -2494,7 +2498,8 @@ async def main() -> None:
         )
         dispatcher.include_router(
             build_router(settings, BotStore(engine), cipher, control_cipher, freshness,
-                         subscription_links, test_billing=test_billing),
+                         subscription_links, test_billing=test_billing,
+                         payment_test=payment_test),
         )
         async with Bot(token=settings.bot_token) as bot:
             await dispatcher.start_polling(
