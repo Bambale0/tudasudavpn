@@ -11,12 +11,14 @@ import httpx
 import sqlalchemy as sa
 from authlib.integrations.base_client import OAuthError
 from authlib.integrations.starlette_client import OAuth
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import FastAPI, Form, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from itsdangerous import BadData, URLSafeTimedSerializer
 from joserfc.errors import JoseError
 from sqlalchemy.dialects.postgresql import insert
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
 from tudasudavpn.bot_store import plans, users
@@ -116,10 +118,36 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
             media_type="text/css",
         )
 
+    @app.exception_handler(StarletteHTTPException)
+    async def unavailable_page(_request: Request, error: StarletteHTTPException):
+        response = page(
+            "Страница недоступна",
+            '<p>Проверьте адрес или вернитесь к списку тарифов.</p>'
+            '<p><a href="/">Посмотреть тарифы</a></p>',
+            status_code=error.status_code,
+        )
+        response.headers.update(error.headers or {})
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_form(_request: Request, _error: RequestValidationError):
+        return page(
+            "Не удалось открыть страницу",
+            '<p>Проверьте ссылку или вернитесь к тарифам и отправьте форму ещё раз. '
+            'Если вы вводили промокод, проверьте, что в нём не больше 32 символов.</p>'
+            '<p><a href="/">Вернуться к тарифам</a></p>',
+            status_code=422,
+        )
+
     @app.get("/", response_class=HTMLResponse)
     def catalog(request: Request) -> HTMLResponse:
         if "user_id" not in request.session:
-            return page("Доступ к VPN", '<p><a href="/auth/telegram">Войти через Telegram</a></p>')
+            return page(
+                "Подписка tuda suda VPN",
+                '<p>Войдите через тот же аккаунт Telegram, который используете в боте. '
+                'Так после оплаты подписка появится в разделе «Моя подписка».</p>'
+                '<p><a href="/auth/telegram">Войти через Telegram</a></p>',
+            )
         with billing.engine.connect() as db:
             allowed = can_purchase(db, request.session["user_id"])
             available = db.execute(sa.select(
@@ -140,12 +168,15 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
                 f'<p>{plan.duration_days} дн. · {amount // 100}.{amount % 100:02d} ₽</p>'
                 f'<form method="post" action="/orders">'
                 f'<input type="hidden" name="intent" value="{escape(intent)}">'
-                f'<label>Промокод (если есть) <input name="promo_code" maxlength="32"></label><br>'
+                f'<label>Промокод, если есть <input name="promo_code" maxlength="32"></label><br>'
                 f'<button type="submit">Перейти к оплате в ЮKassa</button></form></article>'
             )
-        catalog_text = "".join(cards) or "<p>Доступных тарифов пока нет.</p>"
+        catalog_text = "".join(cards) or (
+            "<p>Доступных тарифов пока нет. Загляните позже или создайте обращение в боте.</p>"
+        )
         if not allowed:
-            catalog_text = "<p>Создание заказов для этого аккаунта недоступно.</p>"
+            catalog_text = ("<p>Для этого аккаунта пока нельзя создать заказ. Если нужна помощь, "
+                            "откройте «Поддержку» в Telegram-боте.</p>")
         if recent:
             items = "".join(
                 f'<li><a href="/orders/{row.id}">{escape(row.plan_name)}</a></li>' for row in recent
@@ -153,7 +184,9 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
             catalog_text += f"<h2>Последние заказы</h2><ul>{items}</ul>"
         logout = escape(logout_csrf.dumps(request.session["nonce"]))
         return page(
-            "Тарифы", '<p>Тестовая оплата через ЮKassa</p>' + catalog_text
+            "Тарифы", '<p><strong>Тестовая оплата через ЮKassa.</strong></p>'
+            '<p>Выберите тариф. Промокод можно добавить перед переходом в ЮKassa. '
+            'Статус созданного заказа доступен в списке ниже.</p>' + catalog_text
             + f'<form method="post" action="/logout"><input type="hidden" name="token" '
             f'value="{logout}"><button type="submit">Выйти</button></form>',
         )
@@ -177,11 +210,21 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
             token = await login.authorize_access_token(request)
         except (OAuthError, JoseError, httpx.HTTPError, ValueError):
             request.session.clear()
-            return page("Вход не выполнен", '<p><a href="/">Попробовать ещё раз</a></p>',
-                        status_code=400)
+            return page(
+                "Не удалось войти",
+                '<p>Попробуйте ещё раз и подтвердите вход в Telegram. '
+                'Используйте аккаунт, с которого обращаетесь к боту.</p>'
+                '<p><a href="/">Вернуться ко входу</a></p>',
+                status_code=400,
+            )
         user_id = (token.get("userinfo") or {}).get("id")
         if type(user_id) is not int or not 1 <= user_id <= 2**63 - 1:
-            raise HTTPException(403, "Telegram account ID unavailable")
+            return page(
+                "Не удалось войти",
+                '<p>Попробуйте снова войти через Telegram.</p>'
+                '<p><a href="/">Вернуться ко входу</a></p>',
+                status_code=403,
+            )
         await run_in_threadpool(register_customer, user_id)
         request.session.clear()
         request.session.update(user_id=user_id, nonce=secrets.token_urlsafe(32))
@@ -194,7 +237,12 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
         except BadData:
             valid = False
         if not valid:
-            raise HTTPException(403, "Invalid logout request")
+            return page(
+                "Не удалось выйти",
+                '<p>Откройте список тарифов заново и нажмите «Выйти».</p>'
+                '<p><a href="/">Вернуться к тарифам</a></p>',
+                status_code=403,
+            )
         request.session.clear()
         return RedirectResponse("/", status_code=303)
 
@@ -204,18 +252,33 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
         promo_code: str | None = Form(default=None, max_length=32),
     ):
         if "user_id" not in request.session:
-            raise HTTPException(401, "Telegram login required")
+            return page(
+                "Войдите, чтобы создать заказ",
+                '<p>Для оформления подписки войдите через Telegram и снова выберите тариф.</p>'
+                '<p><a href="/auth/telegram">Войти через Telegram</a></p>',
+                status_code=401,
+            )
         try:
             nonce, raw_id, plan_id, revision = intents.loads(intent, max_age=INTENT_TTL)
             if not secrets.compare_digest(nonce, request.session["nonce"]):
                 raise ValueError
             order_id = UUID(raw_id)
         except (BadData, TypeError, ValueError):
-            raise HTTPException(403, "Invalid order intent") from None
+            return page(
+                "Не удалось создать заказ",
+                '<p>Откройте тарифы заново и ещё раз выберите нужную подписку.</p>'
+                '<p><a href="/">Вернуться к тарифам</a></p>',
+                status_code=403,
+            )
         location = f"/orders/{order_id}"
         with billing.engine.connect() as db:
             if not can_purchase(db, request.session["user_id"]):
-                raise HTTPException(403, "Customer unavailable")
+                return page(
+                    "Создание заказа недоступно",
+                    '<p>Если вам нужна помощь, создайте обращение в Telegram-боте.</p>'
+                    '<p><a href="/">Вернуться к тарифам</a></p>',
+                    status_code=403,
+                )
         try:
             billing.create_order(
                 order_id, request.session["user_id"], plan_id, revision,
@@ -224,7 +287,9 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
         except OrderConflict:
             return page(
                 "Заказ недоступен",
-                '<p>Проверьте тариф и промокод.</p><p><a href="/">Посмотреть тарифы</a></p>',
+                '<p>Откройте актуальный список тарифов и выберите подписку заново. '
+                'Если вы вводили промокод, проверьте его написание и условия.</p>'
+                '<p><a href="/">Посмотреть тарифы</a></p>',
                 status_code=409,
             )
         try:
@@ -238,23 +303,41 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
     @app.get("/orders/{order_id}", response_class=HTMLResponse)
     def view_order(request: Request, order_id: UUID):
         if "user_id" not in request.session:
-            return page("Заказ", '<p><a href="/auth/telegram">Войти через Telegram</a></p>',
-                        status_code=401)
+            return page(
+                "Войдите, чтобы посмотреть заказ",
+                '<p>Используйте аккаунт Telegram, с которого оформили заказ. '
+                'После входа откройте его в списке последних заказов.</p>'
+                '<p><a href="/auth/telegram">Войти через Telegram</a></p>',
+                status_code=401,
+            )
         order = billing.order(order_id)
         if order is None or order["user_id"] != request.session["user_id"]:
-            raise HTTPException(404, "Order not found")
+            return page(
+                "Заказ недоступен",
+                '<p>Проверьте, что вошли с нужного аккаунта, или откройте заказ из списка.</p>'
+                '<p><a href="/">К тарифам и заказам</a></p>',
+                status_code=404,
+            )
         status = {
             "creating": "Заказ создаётся. Обновите страницу через несколько секунд.",
-            "pending": "Ожидаем подтверждения оплаты от ЮKassa.",
-            "paid": "Оплата подтверждена. Статус VPN-доступа доступен в Telegram-боте.",
-            "canceled": "Платёж отменён.",
-            "review": "Заказ проверяется.",
+            "pending": "Ожидаем подтверждения оплаты от ЮKassa. Если вы уже оплатили, "
+                       "подождите немного и обновите страницу.",
+            "paid": "Оплата подтверждена. Откройте «Моя подписка» в Telegram-боте. "
+                    "Ключ появится там, когда доступ будет готов.",
+            "canceled": "Платёж отменён. Если подписка ещё нужна, вернитесь к тарифам "
+                        "и оформите новый заказ.",
+            "review": "Заказ проверяется. Если нужна помощь, напишите в поддержку "
+                      "через Telegram-бота и укажите номер заказа.",
         }[order["status"]]
         if order["refunded_kopecks"] == order["amount_kopecks"]:
-            status = "Платёж полностью возвращён."
+            status = ("Платёж полностью возвращён. Актуальный статус доступа можно посмотреть "
+                      "в разделе «Моя подписка» в боте.")
         elif order["refunded_kopecks"]:
-            status = "Часть платежа возвращена. Доступ проверяется."
-        content = f'<p>{escape(order["plan_name"])}</p><p>{status}</p>'
+            status = ("Часть платежа возвращена. Проверяем, как это повлияет на доступ. "
+                      "Если у вас есть вопрос о возврате, создайте обращение в боте.")
+        amount = order["amount_kopecks"]
+        content = (f'<p><strong>{escape(order["plan_name"])}</strong> · '
+                   f'{amount // 100}.{amount % 100:02d} ₽</p><p>{status}</p>')
         if order["promo_code"]:
             discount = order["discount_kopecks"]
             content += (f'<p>Скидка {discount // 100}.{discount % 100:02d} ₽. '
@@ -262,8 +345,10 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
         with billing.engine.connect() as db:
             allowed = can_purchase(db, request.session["user_id"])
         if allowed and order["status"] == "pending" and order["checkout_url"]:
-            content += f'<p><a href="{escape(order["checkout_url"])}">Открыть ЮKassa</a></p>'
-        return page("Заказ", content)
+            content += (f'<p><a href="{escape(order["checkout_url"])}">'
+                        'Открыть страницу оплаты в ЮKassa</a></p>')
+        content += f'<p>Номер заказа <code>{order_id}</code></p>'
+        return page("Заказ", content + '<p><a href="/">К тарифам и заказам</a></p>')
 
     return app
 
