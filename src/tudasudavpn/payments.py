@@ -36,6 +36,10 @@ orders = sa.Table(
     sa.Column("currency", sa.String(3), nullable=False, server_default="RUB"),
     sa.Column("status", sa.String(16), nullable=False, server_default="creating"),
     sa.Column("provider_id", sa.Uuid(), unique=True),
+    sa.Column("provider_test", sa.Boolean(), nullable=False, server_default=sa.true()),
+    sa.Column("provider_shop_id", sa.String(64)),
+    sa.CheckConstraint("provider_test OR provider_shop_id IS NOT NULL",
+                       name="ck_order_live_shop"),
     sa.Column("return_url", sa.Text(), nullable=False),
     sa.Column("checkout_url", sa.Text()),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
@@ -155,10 +159,12 @@ class Refund:
 
 
 class YooKassa:
-    # Production credentials are deliberately unsupported until release gates pass.
-    def __init__(self, shop_id: str, secret: str, *, transport=None):
-        if not shop_id or not secret.startswith("test_") or len(secret) <= 5:
-            raise ValueError("YooKassa test credentials required")
+    def __init__(self, shop_id: str, secret: str, *, test_mode: bool = True, transport=None):
+        prefix = "test_" if test_mode else "live_"
+        if not 1 <= len(shop_id) <= 64 or not secret.startswith(prefix) or len(secret) <= 5:
+            raise ValueError(f"YooKassa {'test' if test_mode else 'live'} credentials required")
+        self.test_mode = test_mode
+        self.shop_id = shop_id
         self.http = httpx.Client(
             base_url="https://api.yookassa.ru/v3",
             auth=(shop_id, secret), timeout=35, follow_redirects=False, trust_env=False,
@@ -172,7 +178,7 @@ class YooKassa:
             raw = response.json()
             if raw["amount"]["currency"] != "RUB":
                 raise ValueError
-            if type(raw["paid"]) is not bool or raw["test"] is not True:
+            if type(raw["paid"]) is not bool or raw["test"] is not self.test_mode:
                 raise ValueError
             status = raw["status"]
             if status not in {"pending", "waiting_for_capture", "succeeded", "canceled"}:
@@ -227,11 +233,24 @@ class Billing:
     def __init__(self, engine: Engine, provider: YooKassa):
         self.engine = engine
         self.provider = provider
+        self.test_mode = provider.test_mode if isinstance(provider, YooKassa) else True
+        self.shop_id = provider.shop_id if isinstance(provider, YooKassa) else None
+
+    def scope(self):
+        shop = orders.c.provider_shop_id == self.shop_id
+        if self.test_mode:
+            shop = sa.or_(shop, orders.c.provider_shop_id.is_(None))
+        return sa.and_(orders.c.provider_test == self.test_mode, shop)
+
+    def matches(self, row) -> bool:
+        return (row["provider_test"] is self.test_mode
+                and (row["provider_shop_id"] == self.shop_id
+                     or (self.test_mode and row["provider_shop_id"] is None)))
 
     def order(self, order_id: UUID):
         with self.engine.connect() as db:
             return db.execute(sa.select(orders).where(
-                orders.c.id == order_id,
+                orders.c.id == order_id, self.scope(),
             )).mappings().one_or_none()
 
     def create_order(
@@ -269,6 +288,7 @@ class Billing:
                 db.execute(insert(orders).values(
                     id=order_id, user_id=user_id, plan_id=plan_id, plan_revision=revision,
                     access_epoch=customer.access_epoch,
+                    provider_test=self.test_mode, provider_shop_id=self.shop_id,
                     plan_name=plan["name"], duration_days=plan["duration_days"] + bonus_days,
                     amount_kopecks=plan["price_kopecks"] - discount, return_url=return_url,
                     promo_code=promo_code, discount_kopecks=discount, promo_bonus_days=bonus_days,
@@ -276,6 +296,8 @@ class Billing:
                 existing = db.execute(sa.select(orders).where(
                     orders.c.id == order_id,
                 )).mappings().one()
+            if not self.matches(existing):
+                raise OrderConflict("Order belongs to another payment mode or shop")
             if (existing["user_id"], existing["plan_id"], existing["plan_revision"],
                     existing["return_url"], existing["promo_code"]) != (
                 user_id, plan_id, revision, return_url, promo_code,
@@ -283,8 +305,7 @@ class Billing:
                 raise OrderConflict("Order request ID conflict")
         return existing
 
-    @staticmethod
-    def _reserve_promo(db, code: str, user_id: int, plan) -> tuple[int, int]:
+    def _reserve_promo(self, db, code: str, user_id: int, plan) -> tuple[int, int]:
         promo = db.execute(sa.select(promotions).where(
             promotions.c.code == code, promotions.c.enabled,
             sa.or_(promotions.c.ends_at.is_(None),
@@ -294,7 +315,8 @@ class Billing:
             raise OrderConflict("Promotion unavailable")
         count, own = db.execute(sa.select(
             sa.func.count(), sa.func.count().filter(orders.c.user_id == user_id),
-        ).where(orders.c.promo_code == code, orders.c.status != "canceled")).one()
+        ).where(orders.c.promo_code == code, orders.c.status != "canceled",
+                self.scope())).one()
         if own or count >= promo["max_orders"]:
             raise OrderConflict("Promotion unavailable")
         price = plan["price_kopecks"]
@@ -314,7 +336,8 @@ class Billing:
             ).with_for_update()).mappings().one_or_none()
             if row is None:
                 return
-            if (payment.amount != row["amount_kopecks"] or not payment.test
+            if (not self.matches(row) or payment.test is not self.test_mode
+                    or payment.amount != row["amount_kopecks"]
                     or row["provider_id"] not in (None, payment.id)
                     or not 0 <= payment.refunded <= payment.amount
                     or (payment.refunded and (payment.status != "succeeded" or not payment.paid))):
@@ -335,7 +358,7 @@ class Billing:
                         next_attempt=sa.func.now(),
                     ))
                 return
-            values = {"provider_id": payment.id}
+            values = {"provider_id": payment.id, "provider_shop_id": self.shop_id}
             if payment.checkout_url:
                 values["checkout_url"] = payment.checkout_url
             if payment.status == "succeeded":
@@ -398,7 +421,7 @@ class Billing:
         # Lease due work briefly, then release DB locks before network I/O.
         with self.engine.begin() as db:
             ids = db.execute(sa.select(orders.c.id).where(
-                orders.c.status.in_(("creating", "pending")),
+                self.scope(), orders.c.status.in_(("creating", "pending")),
                 orders.c.next_check <= sa.func.now(),
             ).order_by(orders.c.next_check, orders.c.id).limit(limit)
                 .with_for_update(skip_locked=True)).scalars().all()
@@ -414,7 +437,7 @@ class Billing:
                 log.warning("Payment reconciliation failed for order %s", order_id)
         with self.engine.begin() as db:
             paid = db.execute(sa.select(orders.c.id, orders.c.provider_id).where(
-                orders.c.status == "paid", orders.c.provider_id.is_not(None),
+                self.scope(), orders.c.status == "paid", orders.c.provider_id.is_not(None),
                 orders.c.refunded_kopecks < orders.c.amount_kopecks,
                 orders.c.next_check <= sa.func.now(),
             ).order_by(orders.c.next_check, orders.c.id).limit(limit)
@@ -434,11 +457,21 @@ class Billing:
         return len(ids) + len(paid)
 
 
+def payment_test_mode() -> bool:
+    mode = os.environ.get("YOOKASSA_MODE", "test")
+    if mode not in {"test", "live"}:
+        raise ValueError("Invalid YooKassa mode")
+    return mode == "test"
+
+
 def billing_from_env() -> Billing:
-    if os.environ.get("YOOKASSA_TEST_ENABLED") != "1":
-        raise RuntimeError("YooKassa test integration is disabled")
+    test_mode = payment_test_mode()
+    flag = "YOOKASSA_TEST_ENABLED" if test_mode else "YOOKASSA_LIVE_ENABLED"
+    if os.environ.get(flag) != "1":
+        raise RuntimeError("YooKassa integration is disabled")
+    provider = YooKassa(os.environ["YOOKASSA_SHOP_ID"], os.environ["YOOKASSA_SECRET_KEY"],
+                       test_mode=test_mode)
     engine = sa.create_engine(os.environ["DATABASE_URL"], hide_parameters=True, pool_pre_ping=True)
-    provider = YooKassa(os.environ["YOOKASSA_SHOP_ID"], os.environ["YOOKASSA_SECRET_KEY"])
     return Billing(engine, provider)
 
 
