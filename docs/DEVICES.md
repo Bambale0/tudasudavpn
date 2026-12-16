@@ -2,7 +2,10 @@
 
 The user opens How to connect, then chooses iPhone/iPad, Android, Windows,
 macOS, Linux, Android TV/TV Box, or Routers / other TVs. Router guides are
-separated into OpenWrt, Keenetic/Netcraze and other models. Every guide
+separated into 17 categories: OpenWrt, Keenetic/Netcraze, TP-Link/Deco,
+ASUS/Merlin, Xiaomi/Redmi, MikroTik, GL.iNet, Huawei/HONOR, D-Link/Zyxel,
+Tenda/Mercusys/Totolink, NETGEAR/Linksys, UniFi/EdgeRouter, pfSense/OPNsense,
+ISP/GPON/Mesh, ImmortalWrt, a separate gateway, and unknown models/Smart TV. Every guide
 links back to the caller's own subscription and support. No personal key is
 embedded in any instruction. A subscription link may be absent in staging;
 the individual configuration file remains the fallback.
@@ -36,3 +39,13 @@ import (where applicable) against staging, verify actual traffic, reconnect,
 profile refresh after reissue, expiry/revocation, DNS/IPv6 behavior and router
 rollback on representative supported hardware. CI checks the Telegram routes,
 content override and reset, not physical devices or app stores.
+
+Additional references checked 2026-12-16: OpenWrt hardware table, TP-Link VPN
+client FAQ 3135 / Deco FAQ 3642, ASUS VPN Fusion FAQ 1048282, MikroTik Container
+reference, GL.iNet VPN Client Profile, UniFi WireGuard client, Netgate VPN
+selection. Links are embedded in their respective guides. Brand-specific
+pages distinguish native support from conditional firmware and separate
+hardware paths; they do not imply that every model can run REALITY. A separate
+compatible gateway allows the primary router to retain its current settings.
+The guide catalog also generates the callback route alternatives, so adding a
+new entry does not require editing a second allowlist.
