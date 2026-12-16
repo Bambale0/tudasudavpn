@@ -17,6 +17,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     LinkPreviewOptions,
     Message,
+    MessageEntity,
 )
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
@@ -38,7 +39,7 @@ from tudasudavpn.content import (
 )
 from tudasudavpn.content import LABELS as CONTENT_LABELS
 from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
-from tudasudavpn.device_guides import DEVICE_GUIDES, GUIDES, ROUTER_GUIDES
+from tudasudavpn.device_guides import DEVICE_GUIDE_ROWS, GUIDES, ROUTER_GUIDES
 from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
 from tudasudavpn.key_message import key_message
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
@@ -65,11 +66,36 @@ from tudasudavpn.trials import TrialConflict, Trials
 PAGE_SIZE = 8
 
 
-def keyboard(*buttons: tuple[str, str]) -> InlineKeyboardMarkup:
+def keyboard_rows(
+    *rows: tuple[tuple[str, str], ...], primary: str | None = None,
+) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=label, callback_data=f"vpn:{action}")]
-        for label, action in buttons
+        [InlineKeyboardButton(
+            text=label, callback_data=f"vpn:{action}",
+            style="primary" if action == primary else None,
+        ) for label, action in row]
+        for row in rows
     ])
+
+
+def keyboard(*buttons: tuple[str, str]) -> InlineKeyboardMarkup:
+    return keyboard_rows(*((button,) for button in buttons))
+
+
+def guide_button(key: str) -> tuple[str, str]:
+    label = {
+        "guide_tv": "📺 Android TV",
+        "guide_router": "📡 Роутеры и другие ТВ",
+        "guide_other_router": "Другие модели и Smart TV",
+    }.get(key, GUIDES[key][0])
+    return label, "guide:" + key.removeprefix("guide_")
+
+
+def guide_heading(text: str) -> list[MessageEntity] | None:
+    heading, separator, _ = text.partition("\n")
+    if not separator or not heading.strip():
+        return None
+    return [MessageEntity(type="bold", offset=0, length=len(heading.encode("utf-16-le")) // 2)]
 
 
 HOME = ("Главное меню", "home")
@@ -2313,32 +2339,36 @@ def build_router(
             )
         elif action == "instructions":
             rows = await Content(store.engine).read("instructions")
+            text = value_or(rows, "instructions", INSTRUCTIONS)
             await message.answer(
-                value_or(rows, "instructions", INSTRUCTIONS) + "\n\nВыберите своё устройство.",
-                reply_markup=keyboard(
-                    *((GUIDES[key][0], "guide:" + key.removeprefix("guide_"))
-                      for key in DEVICE_GUIDES),
-                    ("Моя подписка", "subscription"), ("Поддержка", "support"), HOME,
+                text, entities=guide_heading(text),
+                reply_markup=keyboard_rows(
+                    *(tuple(guide_button(key) for key in row) for row in DEVICE_GUIDE_ROWS),
+                    (("🔑 Моя подписка", "subscription"),),
+                    (HOME, ("Помощь", "support")),
+                    primary="subscription",
                 ),
                 parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
         elif action.startswith("guide:"):
             key = "guide_" + action.split(":", 1)[1]
             rows = await Content(store.engine).read(key)
-            buttons = []
+            text = value_or(rows, key, GUIDES[key][1])
+            button_rows = []
             if key == "guide_router":
-                buttons.extend(
-                    (GUIDES[router_key][0], "guide:" + router_key.removeprefix("guide_"))
-                    for router_key in ROUTER_GUIDES
-                )
-            elif key in ROUTER_GUIDES:
-                buttons.append(("Все роутеры", "guide:router"))
-            buttons.extend([
-                ("Моя подписка", "subscription"), ("Поддержка", "support"),
-                ("Все устройства", "instructions"), HOME,
+                openwrt, keenetic, other = (guide_button(router) for router in ROUTER_GUIDES)
+                button_rows.extend([(openwrt, keenetic), (other,)])
+            else:
+                button_rows.append((("🔑 Показать ключ", "config"),))
+            button_rows.extend([
+                (("Моя подписка", "subscription"), ("Помощь", "support")),
+                (("‹ Все устройства", "instructions"),),
             ])
+            if key in ROUTER_GUIDES:
+                button_rows.insert(-1, (("‹ Все роутеры", "guide:router"),))
             await message.answer(
-                value_or(rows, key, GUIDES[key][1]), reply_markup=keyboard(*buttons),
+                text, entities=guide_heading(text),
+                reply_markup=keyboard_rows(*button_rows, primary="config"),
                 parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
         elif action == "faq":

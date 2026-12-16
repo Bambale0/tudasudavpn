@@ -133,4 +133,10 @@ GUIDES = {
 }
 
 ROUTER_GUIDES = ("guide_openwrt", "guide_keenetic", "guide_other_router")
-DEVICE_GUIDES = tuple(key for key in GUIDES if key not in ROUTER_GUIDES)
+DEVICE_GUIDE_ROWS = (
+    ("guide_ios", "guide_android"),
+    ("guide_windows", "guide_macos"),
+    ("guide_linux", "guide_tv"),
+    ("guide_router",),
+)
+DEVICE_GUIDES = tuple(key for row in DEVICE_GUIDE_ROWS for key in row)

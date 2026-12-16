@@ -319,7 +319,7 @@ def test_private_menu_with_postgres(database_url):
                 _, support = await client.send("vpn:support")
                 assert "@test_support" in support.text and "Мои обращения" in support.text
                 _, instructions = await client.send("vpn:instructions")
-                assert "VLESS" in instructions.text
+                assert "Выберите устройство" in instructions.text
                 _, empty = await client.send("vpn:subscription")
                 assert empty.text.startswith("У вас пока нет подписки.")
 
@@ -1037,7 +1037,12 @@ def test_device_guides_and_router_content(database_url):
                             for row in message.reply_markup.inline_keyboard for button in row]
 
                 _, menu = await client.send("vpn:instructions")
-                assert "VLESS" in menu.text
+                assert menu.text.startswith("Как подключить VPN\n\nВыберите устройство.")
+                assert menu.entities[0].type == "bold"
+                menu_rows = menu.reply_markup.inline_keyboard
+                assert [len(row) for row in menu_rows] == [2, 2, 2, 1, 1, 2]
+                assert menu_rows[4][0].callback_data == "vpn:subscription"
+                assert menu_rows[4][0].style == "primary"
                 for key in DEVICE_GUIDES:
                     assert "vpn:guide:" + key.removeprefix("guide_") in callbacks(menu)
                 _, routers = await client.send("vpn:guide:router")
@@ -1047,8 +1052,12 @@ def test_device_guides_and_router_content(database_url):
                     route = "vpn:guide:" + key.removeprefix("guide_")
                     _, guide = await client.send(route)
                     assert guide.text == default
+                    assert guide.entities[0].type == "bold"
                     for action in ("vpn:subscription", "vpn:support", "vpn:instructions"):
                         assert action in callbacks(guide)
+                    if key != "guide_router":
+                        first = guide.reply_markup.inline_keyboard[0][0]
+                        assert first.callback_data == "vpn:config" and first.style == "primary"
                     assert all(len(action.encode()) <= 64 for action in callbacks(guide))
                     assert len(default.encode("utf-16-le")) // 2 <= 3000
                 denied, = await client.send("vpn:admin:ce:guide_openwrt:0")
