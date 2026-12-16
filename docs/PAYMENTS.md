@@ -44,6 +44,9 @@ and refund.succeeded.
 The handler re-fetches the payment by ID over authenticated HTTPS; it never
 trusts the notification's payment status or amount. If verification fails,
 returns 503 so delivery can retry. Polling is an independent recovery route.
+For the first 15 minutes after order creation, a verified pending response
+schedules another check in 15 seconds. Older orders and failed checks keep
+the five-minute interval.
 
 Orders are immutable snapshots. Idempotence-Key is the order UUID; after 23h
 without a provider ID the ambiguous order moves to review, not a new POST.
