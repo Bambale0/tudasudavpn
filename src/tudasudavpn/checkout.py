@@ -155,12 +155,13 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
                 plans.c.price_kopecks,
             ).where(plans.c.published, plans.c.price_kopecks > 0).order_by(plans.c.id)).all()
             recent = db.execute(sa.select(orders.c.id, orders.c.plan_name).where(
-                orders.c.user_id == request.session["user_id"],
+                orders.c.user_id == request.session["user_id"], billing.scope(),
             ).order_by(orders.c.created_at.desc(), orders.c.id.desc()).limit(5)).all()
         cards = []
         for plan in available if allowed else ():
             intent = intents.dumps([
                 request.session["nonce"], str(uuid4()), plan.id, plan.revision,
+                billing.test_mode, billing.shop_id,
             ])
             amount = plan.price_kopecks
             cards.append(
@@ -259,8 +260,11 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
                 status_code=401,
             )
         try:
-            nonce, raw_id, plan_id, revision = intents.loads(intent, max_age=INTENT_TTL)
-            if not secrets.compare_digest(nonce, request.session["nonce"]):
+            nonce, raw_id, plan_id, revision, test_mode, shop_id = intents.loads(
+                intent, max_age=INTENT_TTL,
+            )
+            if (not secrets.compare_digest(nonce, request.session["nonce"])
+                    or test_mode is not billing.test_mode or shop_id != billing.shop_id):
                 raise ValueError
             order_id = UUID(raw_id)
         except (BadData, TypeError, ValueError):
