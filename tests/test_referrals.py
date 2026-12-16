@@ -77,6 +77,10 @@ def test_attribution_and_bonus_uniqueness():
                 ))
             row, = await service.candidates()
             assert row["bonus_days"] == 7
+            live = Referrals(isolated, test_mode=False)
+            assert not await live.candidates()
+            with pytest.raises(ReferralConflict):
+                await live.approve(999, 105, order_id)
             with pytest.raises(ReferralConflict):
                 await service.approve(999, 105, order_id, {inviter})
             grant_ids = await asyncio.gather(
