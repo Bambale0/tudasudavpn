@@ -28,6 +28,7 @@ from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
 from tudasudavpn.config import Settings, can_admin
 from tudasudavpn.content import (
+    FAQ,
     INSTRUCTIONS,
     WELCOME,
     Content,
@@ -65,6 +66,12 @@ def keyboard(*buttons: tuple[str, str]) -> InlineKeyboardMarkup:
 
 HOME = ("Главное меню", "home")
 ADMIN_HOME = ("Админ-меню", "admin")
+ADMIN_INTRO = (
+    "Управление tuda suda VPN\n\n"
+    "Начните со «Сводки», чтобы посмотреть состояние сервиса. В разделе «На проверке» "
+    "собраны операции, которые требуют внимания. Другие разделы помогут управлять "
+    "тарифами, пользователями, сообщениями и настройками VPN."
+)
 USER_BUTTONS = (
     ("Тарифы", "catalog:0"),
     ("Моя подписка", "subscription"),
@@ -166,7 +173,7 @@ def build_router(
         referral_rule = await Referrals(store.engine).rule()
         if referral_rule and referral_rule["enabled"] and user_id not in settings.admin_ids:
             buttons.append(("Пригласить друга", "referral"))
-        if value_or(content, "faq"):
+        if value_or(content, "faq") or "faq" not in content:
             buttons.append((value_or(content, "faq_button", "Частые вопросы"), "faq"))
         text = value_or(content, "welcome", WELCOME)
         markup = keyboard(*buttons)
@@ -202,7 +209,7 @@ def build_router(
         if not can_admin(actor.id, message.chat.type, settings.admin_ids):
             await message.answer("Доступ запрещён.")
             return
-        await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+        await message.answer(ADMIN_INTRO, reply_markup=ADMIN_MENU)
 
     async def show_referrals(message: Message, offset: int = 0):
         service = Referrals(store.engine)
@@ -214,8 +221,8 @@ def build_router(
             f"Партнёрская программа: {state}",
             f"Приглашено: {invited} · одобрено: {approved} · выдано: {delivered}",
             f"Возврат по бонусному заказу: {refunded} (ручная проверка)",
-            "Настройки применяются к новым приглашениям.",
-            "Бонусные заявки требуют подтверждения.",
+            "Откройте настройки, чтобы выбрать условия для новых приглашений. "
+            "Заявки на бонус можно проверить и подтвердить в этом разделе.",
         ]
         if rule and rule["enabled"]:
             lines.append(
@@ -265,7 +272,7 @@ def build_router(
     async def show_promos(message: Message, page: int = 0):
         recent = await Promotions(store.engine).recent(page * PAGE_SIZE, PAGE_SIZE + 1)
         buttons = [("➕ Создать промокод", "admin:promo_new")]
-        lines = ["Промокоды"]
+        lines = ["Промокоды\n", "Добавьте скидку или бонусные дни и задайте лимит применений."]
         for promo in recent[:PAGE_SIZE]:
             code, revision = promo["code"], promo["revision"]
             state = "включён" if promo["enabled"] else "выключен"
@@ -400,8 +407,16 @@ def build_router(
         revision = (rows.get(key) or {}).get("revision", 0)
         if key == "photo":
             current = "Фото задано." if value_or(rows, key) else "Фото пока не задано."
+        elif key == "faq" and key in rows and not value_or(rows, key):
+            current = "Раздел скрыт из меню. Добавьте текст, чтобы снова показать его."
         else:
-            fallback = GUIDES[key][1] if key in GUIDES else "Пользовательское значение не задано."
+            defaults = {
+                "welcome": WELCOME, "instructions": INSTRUCTIONS, "faq": FAQ,
+                "faq_button": "Частые вопросы",
+                **{f'{action.split(":", 1)[0]}_button': label for label, action in USER_BUTTONS},
+                **{guide_key: text for guide_key, (_, text) in GUIDES.items()},
+            }
+            fallback = defaults[key]
             current = value_or(rows, key, fallback)
         await message.answer(
             f"{CONTENT_LABELS[key]}\n\n{current}",
@@ -426,7 +441,8 @@ def build_router(
         buttons.append(ADMIN_HOME)
         days = rule["duration_days"]
         await message.answer(
-            f"Пробный доступ {state}.\nСрок: {days if days is not None else 'не задан'}",
+            f"Пробный доступ {state}.\nСрок: {days if days is not None else 'не задан'}\n\n"
+            "Откройте настройки, чтобы выбрать тариф и число дней для новых заявок.",
             reply_markup=keyboard(*buttons),
         )
 
@@ -443,11 +459,15 @@ def build_router(
             buttons.append(("Дальше", f"{prefix}tickets:{offset + PAGE_SIZE}"))
         buttons.append(ADMIN_HOME if admin else HOME)
         if admin:
-            text = "Открытые обращения" if rows else "Открытых обращений нет."
+            text = ("Открытые обращения\n\n"
+                    "Выберите обращение, чтобы прочитать переписку и ответить."
+                    if rows else "Открытых обращений нет. Новые сообщения появятся здесь.")
         else:
             buttons.insert(0, ("Создать обращение", "ticket_new"))
-            text = ("Ваши обращения\n"
-                    "Пароли, VPN-ключи и данные карты отправлять не нужно.")
+            intro = ("Выберите обращение, чтобы прочитать ответ или дополнить сообщение."
+                     if rows else "На этой странице пока нет обращений.")
+            text = (f"Ваши обращения\n\n{intro}\n"
+                    "Чтобы задать новый вопрос, нажмите «Создать обращение».")
         await message.answer(text, reply_markup=keyboard(*buttons))
 
     async def show_ticket(
@@ -669,7 +689,8 @@ def build_router(
             buttons.append(("Далее", f"admin:nodes:{page + 1}"))
         buttons.append(ADMIN_HOME)
         await message.answer(
-            "VPN-серверы" if rows else "Нет зарегистрированных VPN-серверов.",
+            "VPN-серверы\n\nВыберите сервер, чтобы посмотреть его настройки и состояние."
+            if rows else "Нет зарегистрированных VPN-серверов.",
             reply_markup=keyboard(*buttons),
         )
 
@@ -1158,9 +1179,9 @@ def build_router(
         rows = await Operations(store.engine).queues()
         await message.answer(
             "Очереди и задержки\n\n" + "\n\n".join(queue_text(row) for row in rows) +
-            "\n\nПо расписанию — срок попытки наступил, но обработчик может быть занят "
-            "или выключен. Начато — выдача подготовлена либо отправка начата; "
-            "это не подтверждение доставки. Старшая — возраст старейшей записи.",
+            "\n\n«По расписанию» показывает операции, для которых уже наступил срок попытки. "
+            "«Начато» показывает подготовленную выдачу или начатую отправку. "
+            "По возрасту старейшей записи можно увидеть, как долго ждёт заявка.",
             reply_markup=keyboard(
                 ("Обновить", "admin:queues"), ("На проверке", "admin:reviews:0"),
                 ("VPN-серверы", "admin:nodes:0"), ADMIN_HOME,
@@ -1170,7 +1191,8 @@ def build_router(
 
     async def show_reviews(message: Message, page: int) -> None:
         rows = await Operations(store.engine).reviews(page * PAGE_SIZE, PAGE_SIZE + 1)
-        lines = ["На ручной проверке", "Записи не удаляются и не повторяются из этого раздела."]
+        lines = ["На ручной проверке\n", "Откройте карточку клиента, чтобы сверить операцию. "
+                 "Этот список показывает причину проверки и идентификатор записи."]
         buttons = []
         for row in rows[:PAGE_SIZE]:
             reason = REVIEW_REASONS.get(row["reason"], "Требуется ручная сверка")
@@ -1202,7 +1224,8 @@ def build_router(
             buttons.append(("Далее", f"admin:users:{page + 1}"))
         buttons.extend([("🔎 Найти пользователя", "admin:find"), ADMIN_HOME])
         await message.answer(
-            "Пользователи" if rows else "На странице нет пользователей.",
+            "Пользователи\n\nВыберите карточку, чтобы посмотреть подписку и статус доступа."
+            if rows else "На странице нет пользователей. Можно поискать по Telegram ID.",
             reply_markup=keyboard(*buttons),
         )
 
@@ -1357,6 +1380,16 @@ def build_router(
             lines.append(line)
         title = "Все тарифы" if admin else "Тарифы"
         empty = "На этой странице нет тарифов." if page else "Тарифов пока нет."
+        guide = (
+            "Выберите тариф, чтобы изменить цену, срок или публикацию."
+            if admin else "Рядом с каждым тарифом указаны срок и полная стоимость в рублях. "
+            "Оформление заказа и оплата через ЮKassa проходят на сайте tuda suda VPN."
+        )
+        if not lines:
+            guide = (
+                "Нажмите «Создать тариф», чтобы добавить предложение."
+                if admin else "Загляните сюда позже или напишите в поддержку, если нужен доступ."
+            )
         body = "\n".join(lines) or empty
         prefix = "admin:catalog" if admin else "catalog"
         buttons = []
@@ -1371,7 +1404,8 @@ def build_router(
         if len(plans) > PAGE_SIZE:
             buttons.append(("Следующая страница", f"{prefix}:{page + 1}"))
         buttons.append(ADMIN_HOME if admin else HOME)
-        await message.answer(f"{title}\n\n{body}", reply_markup=keyboard(*buttons))
+        await message.answer(f"{title}\n\n{body}\n\n{guide}",
+                             reply_markup=keyboard(*buttons))
 
     async def show_plan(message: Message, plan: Plan) -> None:
         visible = "Опубликован" if plan.published else "Скрыт"
@@ -1435,20 +1469,36 @@ def build_router(
         subscription = await store.subscription(user_id)
         pending = await pending_fulfillment(store.engine, user_id)
         manual_pending = await ManualGrants(store.engine).pending(user_id)
-        notice = "\nОплата подтверждена. Подключение готовится." if pending else ""
+        notice = "\nОплата подтверждена. Готовим ваш VPN-доступ." if pending else ""
         if manual_pending:
-            notice += "\nРучная выдача подписки в обработке."
+            notice += "\nГотовим доступ по заявке от поддержки."
         if await Trials(store.engine).pending(user_id):
             notice += "\nПробный доступ готовится."
         if subscription is None:
-            text = notice.strip() or "У вас пока нет подписки."
-            await message.answer(text, reply_markup=keyboard(HOME))
+            text = (
+                notice.strip() + "\n\nОткройте этот раздел чуть позже, чтобы проверить статус."
+                if notice else "У вас пока нет подписки.\n\nВ разделе «Тарифы» можно "
+                "посмотреть варианты доступа. Если вы уже оплатили заказ, проверьте "
+                "его статус на сайте и убедитесь, что вошли с этого аккаунта Telegram."
+            )
+            await message.answer(text, reply_markup=keyboard(
+                ("Посмотреть тарифы", "catalog:0"), ("Поддержка", "support"), HOME,
+            ))
             return
         expiry = subscription.expires_at.astimezone(timezone.utc)
         status = "Активна" if subscription.active else "Неактивна"
-        buttons = [HOME]
+        guide = (
+            "Подготовим данные для подключения. Проверьте этот раздел чуть позже."
+            if subscription.active else "Чтобы снова подключиться, посмотрите доступные тарифы."
+        )
+        buttons = [("Поддержка", "support"), HOME]
+        if not subscription.active:
+            buttons.insert(0, ("Посмотреть тарифы", "catalog:0"))
         if subscription.active and subscription.has_config and cipher is not None:
-            buttons = [("Скачать конфигурацию", "config"), ("Показать QR", "qr"), HOME]
+            guide = ("Скачайте файл с ключом или откройте QR-код. "
+                     "Шаги для вашего устройства есть в разделе «Как подключиться».")
+            buttons = [("Скачать конфигурацию", "config"), ("Показать QR", "qr"),
+                       ("Как подключиться", "instructions"), HOME]
             if subscription_links is not None:
                 buttons.insert(-1, ("Ссылка подписки", "sub_link"))
         if subscription.active and cipher is not None and control_cipher is not None:
@@ -1459,8 +1509,10 @@ def build_router(
             elif revision is not None:
                 buttons.insert(-1, ("Перевыпустить ключ", f"key_reissue:{revision}"))
         await message.answer(
-            f"{subscription.plan_name}\nСтатус: {status}\nДо {expiry:%d.%m.%Y %H:%M} UTC{notice}",
+            f"Моя подписка\n\n{subscription.plan_name}\n"
+            f"Статус: {status}\nДо {expiry:%d.%m.%Y %H:%M} UTC{notice}\n\n{guide}",
             reply_markup=keyboard(*buttons),
+            parse_mode=None,
         )
 
     async def send_config(message: Message, user_id: int, *, qr: bool) -> None:
@@ -1473,16 +1525,25 @@ def build_router(
                 pass
         if not (8 < len(config) <= 1024 and config.startswith(b"vless://")
                 and all(33 <= byte <= 126 for byte in config)):
-            await message.answer("Конфигурация сейчас недоступна.", reply_markup=keyboard(HOME))
+            await message.answer(
+                "Конфигурация сейчас недоступна. Проверьте статус подписки. "
+                "Если она активна и файл по-прежнему не открывается, напишите в поддержку.",
+                reply_markup=keyboard(("Моя подписка", "subscription"),
+                                      ("Поддержка", "support"), HOME),
+            )
             return
         if qr:
             data = await asyncio.to_thread(qr_png, config)
             await message.answer_photo(
                 BufferedInputFile(data, filename="vpn.png"), protect_content=True,
+                caption="Откройте этот код на одном устройстве и отсканируйте "
+                        "его в VPN-приложении на другом. Храните QR-код у себя.",
             )
         else:
             await message.answer_document(
                 BufferedInputFile(config, filename="vpn.txt"), protect_content=True,
+                caption="Откройте файл, скопируйте ссылку целиком и добавьте её "
+                        "в VPN-приложение. Храните ключ у себя.",
             )
 
     @router.callback_query(F.data.regexp(
@@ -1536,12 +1597,12 @@ def build_router(
         if action == "home":
             await show_home(message, user_id)
         elif action == "admin":
-            await message.answer("Управление tuda suda VPN", reply_markup=ADMIN_MENU)
+            await message.answer(ADMIN_INTRO, reply_markup=ADMIN_MENU)
         elif action == "referral":
             service = Referrals(store.engine)
             await store.register(user_id)
             invited, approved, delivered, _ = await service.stats(user_id)
-            text = (f"Приглашено: {invited}\nОдобрено бонусов: {approved}\n"
+            text = (f"Пригласить друга\n\nПриглашено: {invited}\nОдобрено бонусов: {approved}\n"
                     f"Выдано бонусов: {delivered}")
             try:
                 code = await service.code(user_id, settings.admin_ids)
@@ -1549,7 +1610,8 @@ def build_router(
                 if not bot_user.username:
                     raise ReferralConflict
                 text += f"\n\nhttps://t.me/{bot_user.username}?start=r_{code}"
-                text += "\nБонус после оплаты и проверки заказа приглашённого друга."
+                text += ("\n\nОтправьте эту ссылку другу. Бонус можно получить после "
+                         "оплаты и проверки его заказа. Здесь можно следить за статусом.")
             except ReferralConflict:
                 text += "\nНовые приглашения сейчас недоступны."
             await message.answer(text, reply_markup=keyboard(HOME), parse_mode=None)
@@ -1615,10 +1677,14 @@ def build_router(
             else:
                 await show_referrals(message)
         elif action == "admin:content":
-            await message.answer("Редактор бота", reply_markup=keyboard(
-                *((label, f"admin:content:{key}") for key, label in CONTENT_LABELS.items()),
-                ADMIN_HOME,
-            ))
+            await message.answer(
+                "Редактор бота\n\nВыберите экран, чтобы посмотреть текст или изменить его. "
+                "Здесь же можно заменить фото приветствия и названия кнопок.",
+                reply_markup=keyboard(
+                    *((label, f"admin:content:{key}") for key, label in CONTENT_LABELS.items()),
+                    ADMIN_HOME,
+                ),
+            )
         elif action.startswith("admin:content:"):
             await show_content(message, action.rsplit(":", 1)[1])
         elif action.startswith(("admin:ce:", "admin:cr:")):
@@ -1741,14 +1807,19 @@ def build_router(
             try:
                 result = await Trials(store.engine).request(user_id)
                 text = {
-                    "pending": "Готовим пробный доступ. Статус можно проверить в подписке.",
-                    "used": "Пробный доступ для этого аккаунта уже выдан.",
-                    "review": "Заявка на пробный доступ требует проверки.",
+                    "pending": "Готовим пробный доступ. Когда ключ будет готов, "
+                               "он появится в разделе «Моя подписка».",
+                    "used": "Пробный доступ для этого аккаунта уже выдан. "
+                            "Проверьте его срок в разделе «Моя подписка».",
+                    "review": "Заявка на пробный доступ на проверке. "
+                              "Если у вас есть вопрос о заявке, напишите в поддержку.",
                 }[result]
             except TrialConflict:
-                text = "Пробный доступ для этого аккаунта сейчас недоступен."
+                text = ("Пробный доступ для этого аккаунта сейчас недоступен. "
+                        "Если вы считаете, что это ошибка, напишите в поддержку.")
             await message.answer(
-                text, reply_markup=keyboard(("Моя подписка", "subscription"), HOME),
+                text, reply_markup=keyboard(("Моя подписка", "subscription"),
+                                            ("Поддержка", "support"), HOME),
             )
         elif action == "admin:trial":
             await show_trial_settings(message)
@@ -1773,21 +1844,26 @@ def build_router(
                 await show_trial_settings(message)
         elif action == "news":
             await message.answer(
-                "Новости и предложения — только с вашего согласия.",
+                "Новости и предложения\n\n"
+                "Подпишитесь, если хотите получать новости сервиса и предложения в этом чате. "
+                "Изменить выбор можно здесь в любой момент.",
                 reply_markup=keyboard(("Подписаться", "news:on"),
                                       ("Отписаться", "news:off"), HOME),
             )
         elif action in {"news:on", "news:off"}:
             enabled = action == "news:on"
             await broadcasts().consent(user_id, enabled)
-            await message.answer("Вы подписаны." if enabled else "Вы отписаны.",
+            await message.answer("Готово! Будем присылать новости в этот чат."
+                                 if enabled else "Готово. Вы отписались от новостей.",
                                  reply_markup=keyboard(HOME))
         elif action == "admin:notices":
             choices = [(LABELS[row["kind"]], f'admin:notices:{row["kind"]}')
                        for row in await Notices(store.engine).list_rules()]
-            await message.answer("Служебные уведомления", reply_markup=keyboard(
-                *choices, ADMIN_HOME,
-            ))
+            await message.answer(
+                "Служебные уведомления\n\nВыберите событие, чтобы посмотреть сообщение "
+                "и настройки его отправки.",
+                reply_markup=keyboard(*choices, ADMIN_HOME),
+            )
         elif action.startswith("admin:notices:"):
             await show_notice(message, action.rsplit(":", 1)[1])
         elif action.startswith(("admin:nt:", "admin:ns:")):
@@ -2085,7 +2161,9 @@ def build_router(
         elif action.startswith("sub_link_rotate:"):
             revision = action.rsplit(":", 1)[1]
             await message.answer(
-                "Заменить ссылку подписки? Старый адрес перестанет выдавать профиль.",
+                "Заменить ссылку подписки?\n\nПосле замены старая ссылка перестанет "
+                "обновлять профиль. Добавьте новую ссылку на каждом устройстве, "
+                "где используется подписка.",
                 reply_markup=keyboard(("Подтвердить", f"sub_link_confirm:{revision}"),
                                       ("К подписке", "subscription")),
             )
@@ -2097,13 +2175,18 @@ def build_router(
                             if action.startswith("sub_link_confirm:") else None)
                 link = await subscription_links.get_or_issue(user_id, rotate_revision=revision)
             except (LinkConflict, ValueError):
-                await message.answer("Ссылка подписки сейчас недоступна.",
-                                     reply_markup=keyboard(("К подписке", "subscription")))
+                await message.answer(
+                    "Ссылка подписки сейчас недоступна. Проверьте статус подписки. "
+                    "Если она активна, ключ или QR-код можно взять там же.",
+                    reply_markup=keyboard(("К подписке", "subscription")),
+                )
                 return
             actions = keyboard(("Заменить ссылку", f"sub_link_rotate:{link.revision}"),
                                ("К подписке", "subscription"))
             await message.answer(
-                "Личная ссылка подписки. Скопируйте её и добавьте в VPN-клиент.",
+                "Личная ссылка подписки\n\nНажмите «Скопировать ссылку» и добавьте её "
+                "в VPN-приложение как подписку. Храните ссылку у себя. Если она попала "
+                "к другому человеку, замените её здесь.",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="Скопировать ссылку",
                                           copy_text=CopyTextButton(text=link.url))],
@@ -2114,7 +2197,9 @@ def build_router(
         elif action.startswith("key_reissue:"):
             revision = action.rsplit(":", 1)[1]
             await message.answer(
-                "Перевыпустить ключ? Старый ключ перестанет открывать новые подключения.",
+                "Перевыпустить ключ?\n\nПосле замены старый ключ перестанет открывать "
+                "новые подключения. Когда новый ключ появится в подписке, добавьте его "
+                "на устройствах, где вы пользовались старым.",
                 reply_markup=keyboard(("Подтвердить", f"key_confirm:{revision}"),
                                       ("К подписке", "subscription")),
             )
@@ -2135,13 +2220,24 @@ def build_router(
             await send_config(message, user_id, qr=action == "qr")
         elif action == "support":
             contact = await store.support_contact()
-            await message.answer(contact or "Поддержка доступна через обращения.",
-                                 reply_markup=keyboard(("Мои обращения", "tickets:0"),
-                                                       ("Создать обращение", "ticket_new"), HOME))
+            text = (
+                "Поддержка\n\nПоможем разобраться с подключением, подпиской и оплатой. "
+                "Создайте обращение и кратко опишите, что произошло. Если VPN не "
+                "подключается, добавьте модель устройства, название приложения и текст ошибки.\n\n"
+                "Ответ появится в разделе «Мои обращения». Пароли, ключи VPN, "
+                "QR-коды и данные карты отправлять не нужно."
+            )
+            if contact:
+                text += f"\n\nКонтакт поддержки\n{contact}"
+            await message.answer(
+                text, reply_markup=keyboard(("Создать обращение", "ticket_new"),
+                                            ("Мои обращения", "tickets:0"), HOME),
+                parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
         elif action == "instructions":
             rows = await Content(store.engine).read("instructions")
             await message.answer(
-                value_or(rows, "instructions", INSTRUCTIONS) + "\n\nВыберите устройство:",
+                value_or(rows, "instructions", INSTRUCTIONS) + "\n\nВыберите своё устройство.",
                 reply_markup=keyboard(
                     *((GUIDES[key][0], "guide:" + key.removeprefix("guide_"))
                       for key in DEVICE_GUIDES),
@@ -2171,8 +2267,10 @@ def build_router(
         elif action == "faq":
             rows = await Content(store.engine).read("faq")
             await message.answer(
-                value_or(rows, "faq", "Частые вопросы пока не добавлены."),
-                reply_markup=keyboard(("Моя подписка", "subscription"), HOME),
+                value_or(rows, "faq", FAQ),
+                reply_markup=keyboard(("Моя подписка", "subscription"),
+                                      ("Как подключиться", "instructions"),
+                                      ("Поддержка", "support"), HOME),
                 parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
 

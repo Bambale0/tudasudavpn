@@ -248,8 +248,11 @@ def test_private_menu_with_postgres(database_url):
                 assert isinstance(home, SendMessage)
                 assert [row[0].callback_data for row in home.reply_markup.inline_keyboard] == [
                     "vpn:catalog:0", "vpn:subscription", "vpn:instructions", "vpn:support",
-                    "vpn:news",
+                    "vpn:news", "vpn:faq",
                 ]
+                _, faq = await client.send("vpn:faq")
+                assert "Где взять ключ?" in faq.text
+                assert faq.reply_markup.inline_keyboard[2][0].callback_data == "vpn:support"
                 _, news = await client.send("vpn:news")
                 assert [row[0].callback_data for row in news.reply_markup.inline_keyboard] == [
                     "vpn:news:on", "vpn:news:off", "vpn:home",
@@ -268,11 +271,11 @@ def test_private_menu_with_postgres(database_url):
                 assert "Тариф 8" in second.text and "Тариф 9" not in second.text
                 assert "Тариф 10" not in second.text
                 _, support = await client.send("vpn:support")
-                assert support.text == "@test_support"
+                assert "@test_support" in support.text and "Мои обращения" in support.text
                 _, instructions = await client.send("vpn:instructions")
                 assert "VLESS" in instructions.text
                 _, empty = await client.send("vpn:subscription")
-                assert empty.text == "У вас пока нет подписки."
+                assert empty.text.startswith("У вас пока нет подписки.")
 
                 async with isolated.begin() as connection:
                     await connection.execute(subscriptions.insert().values(
@@ -291,7 +294,7 @@ def test_private_menu_with_postgres(database_url):
                 assert isinstance(photo, SendPhoto)
                 assert photo.photo.data.startswith(b"\x89PNG") and photo.protect_content
                 _, denied = await client.send("vpn:config", user=SECOND_USER)
-                assert denied.text == "Конфигурация сейчас недоступна."
+                assert denied.text.startswith("Конфигурация сейчас недоступна.")
                 forbidden, = await client.send("vpn:qr", chat_type="group", chat_id=-1)
                 assert forbidden.show_alert
 
@@ -314,7 +317,7 @@ def test_private_menu_with_postgres(database_url):
                             .values(**change),
                         )
                     _, denied = await client.send("vpn:qr")
-                    assert denied.text == "Конфигурация сейчас недоступна."
+                    assert denied.text.startswith("Конфигурация сейчас недоступна.")
                     _, inactive = await client.send("vpn:subscription")
                     assert "Неактивна" in inactive.text
                     assert len(inactive.reply_markup.inline_keyboard) == 1
@@ -366,7 +369,7 @@ def test_support_ticket_access_reply_and_close_in_private_telegram(database_url)
                 _, closed = await client.send("vpn:tclose:1:2")
                 assert "Закрыто" in closed.text
                 _, queue = await client.send("vpn:admin:tickets:0", user=ADMIN)
-                assert queue.text == "Открытых обращений нет."
+                assert queue.text.startswith("Открытых обращений нет.")
         finally:
             async with engine.begin() as connection:
                 await connection.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
@@ -388,7 +391,7 @@ def test_bot_editor_updates_copy_menu_and_welcome_photo(database_url):
             async with Bot("12345:synthetic") as bot:
                 client = telegram(bot, BotStore(isolated))
                 initial, = await client.send("/start")
-                assert initial.text == "tuda suda VPN"
+                assert "tuda suda VPN" in initial.text and "Как подключиться" in initial.text
                 for key, value in (("welcome", "Hello"), ("faq", "Common answers"),
                                    ("catalog_button", "Choose a plan")):
                     saved, = await client.send(f"/content_edit {key} 0 | {value}", user=ADMIN)

@@ -300,6 +300,12 @@ def test_hosted_checkout_binds_provider_order_to_verified_telegram_user(setup):
                                                             "code": "synthetic"})
 
     customer = TestClient(app, base_url=settings.origin, follow_redirects=False)
+    home = customer.get("/")
+    assert "тот же аккаунт Telegram" in home.text
+    missing = customer.get("/does-not-exist")
+    assert missing.status_code == 404 and "Страница недоступна" in missing.text
+    invalid = customer.post("/orders", data={"intent": "forged", "promo_code": "a" * 33})
+    assert invalid.status_code == 422 and "Вернуться к тарифам" in invalid.text
     assert customer.post("/orders", data={"intent": "forged"}).status_code == 401
     assert sign_in(customer, 123, break_nonce=True).status_code == 400
     assert sign_in(customer, 123).status_code == 303

@@ -2,7 +2,8 @@
 
 The private admin menu opens **Редактор бота**. It supports the welcome message,
 connection instructions, FAQ and the labels of existing customer menu buttons.
-Publishing FAQ text adds a FAQ button. Resetting that text removes the button.
+The bot shows built-in FAQ text and a FAQ button until an administrator customizes
+the text. Publishing custom text shows the button. Resetting that text removes it.
 Resetting other text restores the built-in value.
 
 Open an editor card and use its versioned command. Telegram sends all text as
