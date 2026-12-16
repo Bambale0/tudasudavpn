@@ -261,7 +261,9 @@ def build_router(
             args = (message.text or "").split(maxsplit=1)
             code = parse_referral(args[1]) if len(args) == 2 else None
             if code:
-                await Referrals(store.engine, test_mode=payment_test).register(actor.id, code, settings.admin_ids)
+                await Referrals(store.engine, test_mode=payment_test).register(
+                    actor.id, code, settings.admin_ids,
+                )
             await show_home(message, actor.id)
 
     @router.message(Command("admin"))
@@ -324,9 +326,13 @@ def build_router(
             if state == "on" and len(terms) == 3:
                 plan, days = map(positive_id, terms[:2])
                 hold = 0 if terms[2] == "0" else positive_id(terms[2])
-                await Referrals(store.engine, test_mode=payment_test).configure(actor.id, version, True, plan, days, hold)
+                await Referrals(store.engine, test_mode=payment_test).configure(
+                    actor.id, version, True, plan, days, hold,
+                )
             elif state == "off" and not terms:
-                await Referrals(store.engine, test_mode=payment_test).configure(actor.id, version, False)
+                await Referrals(store.engine, test_mode=payment_test).configure(
+                    actor.id, version, False,
+                )
             else:
                 raise ValueError
         except (ValueError, ReferralConflict):
