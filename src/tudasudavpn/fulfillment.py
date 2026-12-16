@@ -1,4 +1,4 @@
-"""Durable two-phase fulfillment for the explicitly isolated test environment."""
+"""Durable two-phase fulfillment for an explicitly authorized node pool."""
 
 import argparse
 import json
@@ -19,7 +19,7 @@ from tudasudavpn.access_policy import pending_revocation, revoked_after
 from tudasudavpn.bot_store import key_reissues, pending_key_reissue, subscriptions, users
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.manual_grants import grants, prepared_grant
-from tudasudavpn.payments import Billing, billing_from_env, orders, outbox
+from tudasudavpn.payments import Billing, billing_from_env, orders, outbox, payment_test_mode
 from tudasudavpn.referrals import awards, qualified_order
 from tudasudavpn.trials import has_access_history, trials
 from tudasudavpn.vpn import Credential
@@ -86,10 +86,13 @@ class TestNode:
 class Fulfillment:
     def __init__(
         self, billing: Billing | None, control: ControlStore, cipher: Fernet,
-        node: TestNode | tuple[TestNode, ...],
+        node: TestNode | tuple[TestNode, ...], *, test_mode: bool = True,
     ):
         if billing is not None and billing.engine is not control.engine:
             raise ValueError("Fulfillment requires one transactional database")
+        if billing is not None and billing.test_mode is not test_mode:
+            raise ValueError("Payment and node pool modes must agree")
+        self.test_mode = test_mode
         self.billing = billing
         self.engine = control.engine
         self.control = control
@@ -100,10 +103,9 @@ class Fulfillment:
             raise ValueError("Invalid test node pool")
         self.pool = tuple(sorted(configured, key=lambda n: n.node_id))
 
-    @staticmethod
-    def _available(candidate, row, now):
+    def _available(self, candidate, row, now):
         return (
-            row["test_fulfillment"] and row["token_digest"] is not None
+            row["test_fulfillment"] is self.test_mode and row["token_digest"] is not None
             and row["last_seen"] is not None
             and row["last_seen"] >= now - timedelta(seconds=candidate.freshness_seconds)
         )
@@ -170,7 +172,7 @@ class Fulfillment:
             return self.process_refund(order_id)
         valid = (
             payment.id == order["provider_id"] and payment.order_id == order_id
-            and payment.amount == order["amount_kopecks"] and payment.test
+            and payment.amount == order["amount_kopecks"] and payment.test is self.test_mode
             and payment.status == "succeeded" and payment.paid and not payment.refunded
         )
 
@@ -188,7 +190,8 @@ class Fulfillment:
                 return "complete"
             if job["review_reason"] is not None:
                 return "review"
-            if not valid or row["status"] != "paid" or row["provider_id"] != payment.id:
+            if (not valid or not self.billing.matches(row) or row["status"] != "paid"
+                    or row["provider_id"] != payment.id):
                 return self._review(db, order_id, "payment_not_verified")
             user_id = row["user_id"]
             customer = db.execute(sa.select(users).where(
@@ -217,7 +220,9 @@ class Fulfillment:
             order = db.execute(sa.select(orders).where(
                 orders.c.id == order_id,
             ).with_for_update()).mappings().one_or_none()
-            if order is None or order["status"] != "paid" or not order["refunded_kopecks"]:
+            if (order is None or order["provider_test"] is not self.test_mode
+                    or (self.billing is not None and not self.billing.matches(order))
+                    or order["status"] != "paid" or not order["refunded_kopecks"]):
                 return "waiting_refund"
             job = db.execute(sa.select(outbox).where(
                 outbox.c.order_id == order_id,
@@ -261,7 +266,8 @@ class Fulfillment:
             return None
         node_id = assignment["node_id"]
         node, keys = self.control.locked_snapshot(db, node_id)
-        if not node["test_fulfillment"] or node_id not in {item.node_id for item in self.pool}:
+        if (node["test_fulfillment"] is not self.test_mode
+                or node_id not in {item.node_id for item in self.pool}):
             return None
         current = next((key for key in keys if key.key_id == assignment["key_id"]), None)
         if current is None or current.expires_at != int(job["target_expires_at"].timestamp()):
@@ -302,11 +308,13 @@ class Fulfillment:
         if source is not None:
             if self.billing is None:
                 return "payments_disabled"
+            if self.billing.order(source.order_id) is None:
+                return "waiting_payment_mode"
             if source.provider_id is not None:
                 payment = self.billing.provider.get(source.provider_id)
                 verified = (
                     payment.id == source.provider_id and payment.order_id == source.order_id
-                    and payment.amount == source.amount_kopecks and payment.test
+                    and payment.amount == source.amount_kopecks and payment.test is self.test_mode
                     and payment.paid and payment.status == "succeeded" and not payment.refunded
                 )
         with self.engine.begin() as db:
@@ -316,7 +324,8 @@ class Fulfillment:
                 ).with_for_update()).scalar_one()
                 verified = verified and bool(db.scalar(sa.select(sa.exists(
                     sa.select(1).select_from(orders.join(outbox)).where(
-                        orders.c.id == source.order_id, qualified_order(),
+                        orders.c.id == source.order_id, qualified_order(self.test_mode),
+                        self.billing.scope(),
                     )
                 ))))
             job = db.execute(sa.select(grants).where(
@@ -545,15 +554,19 @@ class Fulfillment:
             key_reissues, key_reissues.c.id, self.process_reissue, limit, retry_seconds,
             key_reissues.c.processed_at.is_(None),
         )
+        order_scope = (self.billing.scope() if self.billing is not None
+                       else orders.c.provider_test == self.test_mode)
+        owned = sa.exists(sa.select(1).where(orders.c.id == outbox.c.order_id, order_scope))
         refunded = sa.exists(sa.select(1).where(
             orders.c.id == outbox.c.order_id, orders.c.refunded_kopecks > 0,
         ))
         refunds = self._run_due(outbox, outbox.c.order_id, self.process_refund, limit,
-                                retry_seconds, refunded, outbox.c.refund_reconciled_at.is_(None))
+                                retry_seconds, owned, refunded,
+                                outbox.c.refund_reconciled_at.is_(None))
         paid = 0
         if self.billing is not None:
             paid = self._run_due(outbox, outbox.c.order_id, self.process, limit, retry_seconds,
-                                 ~refunded, outbox.c.processed_at.is_(None))
+                                 owned, ~refunded, outbox.c.processed_at.is_(None))
         manual = self._run_due(grants, grants.c.id, self.process_manual, limit, retry_seconds,
                                grants.c.confirmed_at.is_not(None), grants.c.processed_at.is_(None))
         trial = self._run_due(
@@ -592,7 +605,7 @@ def cycle_heartbeat(path: Path | None) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Test VPN fulfillment worker")
+    parser = argparse.ArgumentParser(description="VPN fulfillment worker")
     parser.add_argument("--check-config", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
@@ -601,16 +614,18 @@ def main() -> None:
             run_from_env(check_only=True)
         except Exception:
             raise SystemExit("Fulfillment configuration or database check failed") from None
-        print("Fulfillment configuration and test node registration verified")
+        print("Fulfillment configuration and node registration verified")
         return
     run_from_env(check_only=False)
 
 
 def run_from_env(*, check_only: bool) -> None:
-    if os.environ.get("VPN_TEST_FULFILLMENT_ENABLED") != "1":
-        raise RuntimeError("Test fulfillment disabled")
+    test_mode = payment_test_mode()
+    prefix = "VPN_TEST" if test_mode else "VPN_LIVE"
+    if os.environ.get(f"{prefix}_FULFILLMENT_ENABLED") != "1":
+        raise RuntimeError("Fulfillment disabled for selected mode")
     freshness = int(os.environ.get("VPN_NODE_FRESHNESS_SECONDS", "120"))
-    configured = os.environ.get("VPN_TEST_NODES_JSON", "").strip()
+    configured = os.environ.get(f"{prefix}_NODES_JSON", "").strip()
     if configured:
         templates = json.loads(configured)
         if not isinstance(templates, dict):
@@ -618,30 +633,30 @@ def run_from_env(*, check_only: bool) -> None:
         node = tuple(TestNode(UUID(key), value, freshness) for key, value in templates.items())
     else:
         node = TestNode(
-            UUID(os.environ["VPN_TEST_NODE_ID"]), os.environ["VPN_TEST_CONFIG_TEMPLATE"],
+            UUID(os.environ[f"{prefix}_NODE_ID"]), os.environ[f"{prefix}_CONFIG_TEMPLATE"],
             freshness,
         )
     interval = int(os.environ.get("FULFILLMENT_POLL_SECONDS", "15"))
     if not 1 <= interval <= 3600:
         raise ValueError("Invalid fulfillment polling interval")
-    billing = None if os.environ.get("VPN_TEST_MANUAL_ONLY") == "1" else billing_from_env()
+    billing = None if os.environ.get(f"{prefix}_MANUAL_ONLY") == "1" else billing_from_env()
     engine = billing.engine if billing else sa.create_engine(
         os.environ["DATABASE_URL"], hide_parameters=True, pool_pre_ping=True,
     )
     try:
         worker = Fulfillment(
             billing, ControlStore(engine, Fernet(os.environ["CONTROL_ENCRYPTION_KEY"])),
-            Fernet(os.environ["VPN_CONFIG_KEY"]), node,
+            Fernet(os.environ["VPN_CONFIG_KEY"]), node, test_mode=test_mode,
         )
         if check_only:
             with engine.connect() as db:
                 configured_ids = {candidate.node_id for candidate in worker.pool}
                 enrolled = set(db.scalars(sa.select(nodes.c.id).where(
-                    nodes.c.id.in_(configured_ids), nodes.c.test_fulfillment,
+                    nodes.c.id.in_(configured_ids), nodes.c.test_fulfillment == test_mode,
                     nodes.c.token_digest.is_not(None),
                 )))
                 if enrolled != configured_ids:
-                    raise ValueError("Invalid test node registration")
+                    raise ValueError("Invalid node registration for selected mode")
             return
         filename = os.environ.get("VPN_FULFILLMENT_HEARTBEAT")
         heartbeat = Path(filename) if filename else None
