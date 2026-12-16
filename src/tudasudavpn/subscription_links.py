@@ -121,21 +121,29 @@ def create_app(engine: AsyncEngine, config_cipher: Fernet) -> FastAPI:
     async def subscription(token: str) -> Response:
         if TOKEN.fullmatch(token):
             async with engine.connect() as db:
-                encrypted = await db.scalar(sa.select(subscriptions.c.encrypted_config)
-                                            .select_from(subscriptions.join(
+                row = (await db.execute(sa.select(
+                    subscriptions.c.encrypted_config, subscriptions.c.expires_at,
+                ).select_from(subscriptions.join(
                     links, links.c.user_id == subscriptions.c.user_id,
                 )).where(
                     links.c.token_digest == sha256(token.encode("ascii")).digest(),
                     active_subscription(),
-                ))
-            uri = decrypt_vless_config(config_cipher, encrypted)
-            if uri is not None:
+                ))).one_or_none()
+            uri = decrypt_vless_config(config_cipher, row.encrypted_config) if row else None
+            if row is not None and uri is not None:
                 title = await Content(engine).profile_title()
                 branded = branded_vless_uri(uri, title).encode("ascii")
                 header = "base64:" + base64.b64encode(title.encode("utf-8")).decode("ascii")
                 return Response(
                     base64.b64encode(branded + b"\n"), media_type="text/plain",
-                    headers={**RESPONSE_HEADERS, "profile-title": header},
+                    headers={
+                        **RESPONSE_HEADERS, "profile-title": header,
+                        "profile-update-interval": "1",
+                        "subscription-userinfo": (
+                            "upload=0; download=0; total=0; "
+                            f"expire={int(row.expires_at.timestamp())}"
+                        ),
+                    },
                 )
         return Response(status_code=404, headers=RESPONSE_HEADERS)
 

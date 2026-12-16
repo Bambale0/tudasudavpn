@@ -1671,7 +1671,12 @@ def build_router(
             buttons = [("Показать ключ", "config"), ("Показать QR", "qr"),
                        ("Как подключиться", "instructions"), HOME]
             if subscription_links is not None:
-                buttons.insert(-1, ("Ссылка подписки", "sub_link"))
+                buttons.insert(0, ("Ссылка подписки", "sub_link"))
+                guide = (
+                    "Для Happ и других клиентов импортируйте ссылку подписки: "
+                    "так приложение получает срок действия и обновления. "
+                    "Отдельный ключ и QR создают локальную конфигурацию (LOCAL)."
+                )
         if subscription.active and cipher is not None and control_cipher is not None:
             reissues = Reissues(store.engine, control_cipher, cipher)
             changing, revision = await reissues.status(user_id)
@@ -2369,7 +2374,9 @@ def build_router(
             await message.answer(
                 f"{await Content(store.engine).profile_title()}\n\n"
                 "Личная ссылка подписки\n\nНажмите «Скопировать ссылку» и добавьте её "
-                "в VPN-приложение как подписку. Храните ссылку у себя. Если она попала "
+                "в Happ или другое VPN-приложение именно как подписку. "
+                "Срок действия обновляется при обновлении профиля. "
+                "Храните ссылку у себя. Если она попала "
                 "к другому человеку, замените её здесь.",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="Скопировать ссылку", style="primary",

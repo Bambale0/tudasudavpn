@@ -63,6 +63,10 @@ def test_stable_link_reissue_expiry_rotation_and_block():
                 assert response.headers["profile-title"].startswith("base64:")
                 title = base64.b64decode(response.headers["profile-title"][7:]).decode()
                 assert title == PROFILE_TITLE
+                assert response.headers["subscription-userinfo"] == (
+                    f"upload=0; download=0; total=0; expire={int(expiry.timestamp())}"
+                )
+                assert response.headers["profile-update-interval"] == "1"
                 async with isolated.begin() as db:
                     await db.execute(subscriptions.update().values(encrypted_config=None))
                 assert (await client.get(first.url)).status_code == 404
@@ -75,6 +79,11 @@ def test_stable_link_reissue_expiry_rotation_and_block():
                 uri = base64.b64decode(response.content).decode("ascii").strip()
                 assert uri.partition("#")[0] == replacement.decode()
                 assert unquote(urlsplit(uri).fragment) == PROFILE_TITLE
+                renewed = expiry + timedelta(days=30)
+                assert response.headers["subscription-userinfo"] == (
+                    f"upload=0; download=0; total=0; expire={int(renewed.timestamp())}"
+                )
+                assert response.headers["profile-update-interval"] == "1"
                 # The same link and key retain their identity when display copy changes.
                 await Content(isolated).set(999, "profile_title", 0, "New title 🇩🇪")
                 response = await client.get(first.url)
