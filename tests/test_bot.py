@@ -112,11 +112,13 @@ class Telegram:
         return [call.args[1] for call in self.api.await_args_list]
 
 
-def telegram(bot, store, cipher=None, *, test_billing=None, subscription_links=None):
+def telegram(bot, store, cipher=None, *, test_billing=None, subscription_links=None,
+             live_billing=None, payment_test=True):
     dispatcher = Dispatcher()
     dispatcher.include_router(build_router(
         Settings("unused", frozenset({ADMIN})), store, cipher,
         subscription_links=subscription_links, test_billing=test_billing,
+        live_billing=live_billing, payment_test=payment_test,
     ))
     api = AsyncMock(return_value=True)
     client = Telegram(bot, dispatcher, api)
@@ -179,6 +181,71 @@ def test_staging_checkout_buttons_are_private_and_retry_the_same_order():
         assert first[0] != second[0]
         assert first[1:] == (USER, 6, 2, "https://t.me/synthetic_bot")
         assert second[1] == SECOND_USER
+
+    asyncio.run(scenario())
+
+
+def test_live_checkout_buttons_initialize_only_live_orders():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        store.list_plans.return_value = [Plan(
+            id=6, name="Базовая", duration_days=30, price_stars=1,
+            published=True, revision=2, price_kopecks=100_000,
+        )]
+        billing = Mock(spec=Billing)
+        billing.test_mode = False
+        order = {
+            "status": "pending", "checkout_url": "https://checkout.example.invalid/",
+            "plan_name": "Базовая", "amount_kopecks": 100_000,
+        }
+        billing.reconcile.side_effect = [PaymentError(), order, order]
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(bot, store, live_billing=billing, payment_test=False)
+            _, catalog = await client.send("vpn:catalog:0")
+            pay = catalog.reply_markup.inline_keyboard[0][0].callback_data
+            assert pay == "vpn:live_pay:6:2"
+            denied, = await client.send("vpn:test_pay:6:2")
+            assert denied.show_alert
+            denied, = await client.send(pay, chat_type="group", chat_id=-1)
+            assert denied.show_alert
+            denied, = await client.send(pay, chat_id=SECOND_USER)
+            assert denied.show_alert
+            billing.create_order.assert_not_called()
+            responses = await client.send(pay, message_id=10)
+            assert "ту же кнопку" in responses[-1].text
+            responses = await client.send(pay, message_id=10)
+            assert responses[-1].reply_markup.inline_keyboard[0][0].url == order["checkout_url"]
+            await client.send(pay, user=SECOND_USER, message_id=10)
+            first, retry, second = (call.args for call in billing.create_order.call_args_list)
+            assert first == retry
+            assert first[0] != second[0]
+            assert first[1:] == (USER, 6, 2, "https://t.me/synthetic_bot")
+            billing.reset_mock()
+            client = telegram(bot, store, live_billing=billing)
+            denied, = await client.send(pay)
+            assert denied.show_alert
+            billing.create_order.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+def test_disabled_checkout_displays_no_purchase_callback():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        store.list_plans.return_value = [Plan(
+            id=6, name="Базовая", duration_days=30, price_stars=1,
+            published=True, revision=2, price_kopecks=100_000,
+        )]
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(bot, store, payment_test=False)
+            _, catalog = await client.send("vpn:catalog:0")
+            assert "временно недоступна" in catalog.text
+            assert all(
+                "_pay:" not in (button.callback_data or "")
+                for row in catalog.reply_markup.inline_keyboard for button in row
+            )
+            denied, = await client.send("vpn:live_pay:6:2")
+            assert denied.show_alert
 
     asyncio.run(scenario())
 

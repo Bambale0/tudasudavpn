@@ -218,8 +218,13 @@ def build_router(
     *,
     test_billing: Billing | None = None,
     payment_test: bool = True,
+    live_billing: Billing | None = None,
 ) -> Router:
     router = Router()
+    payment_billing = test_billing if payment_test else live_billing
+    if not payment_test and live_billing is not None and live_billing.test_mode is not False:
+        raise ValueError("Live checkout requires live billing")
+    payment_action = "test_pay" if payment_test else "live_pay"
     def customer_admin() -> CustomerAdmin:
         return CustomerAdmin(store.engine, control_cipher)
 
@@ -1481,7 +1486,7 @@ def build_router(
         guide = (
             "Выберите тариф, чтобы изменить цену, срок или публикацию."
             if admin else "Рядом с каждым тарифом указаны срок и полная стоимость в рублях. "
-            "Оформление заказа и оплата через ЮKassa проходят на сайте tuda suda VPN."
+            "Оплата временно недоступна. Обратитесь в поддержку."
         )
         if not lines:
             guide = (
@@ -1491,10 +1496,10 @@ def build_router(
         body = "\n".join(lines) or empty
         prefix = "admin:catalog" if admin else "catalog"
         buttons = []
-        if not admin and test_billing is not None and lines:
+        if not admin and payment_billing is not None and lines:
             guide = "Выберите тариф ниже. Бот подготовит ссылку на оплату в ЮKassa."
             buttons.extend(
-                (f"Оформить · {plan.name[:35]}", f"test_pay:{plan.id:x}:{plan.revision:x}")
+                (f"Оформить · {plan.name[:35]}", f"{payment_action}:{plan.id:x}:{plan.revision:x}")
                 for plan in plans[:PAGE_SIZE]
             )
         if admin:
@@ -1513,13 +1518,16 @@ def build_router(
             keyboard(*buttons, primary="admin:new" if admin else None),
         )
 
-    @router.callback_query(F.data.regexp(r"\Avpn:test_pay:[0-9a-f]{1,16}:[0-9a-f]{1,16}\Z"))
-    async def test_payment(callback: CallbackQuery) -> None:
+    @router.callback_query(F.data.regexp(
+        r"\Avpn:(?:test|live)_pay:[0-9a-f]{1,16}:[0-9a-f]{1,16}\Z",
+    ))
+    async def tariff_payment(callback: CallbackQuery) -> None:
         message = callback.message
         user_id = callback.from_user.id
         if (
-            test_billing is None or not isinstance(message, Message)
+            payment_billing is None or not isinstance(message, Message)
             or not is_private(message, user_id)
+            or callback.data.split(":")[1] != payment_action
         ):
             await callback.answer("Доступ запрещён.", show_alert=True)
             return
@@ -1533,17 +1541,18 @@ def build_router(
         if not 0 < plan_id < 2**63 or not 0 < revision < 2**63:
             await message.answer("Номер тарифа недоступен. Откройте список тарифов заново.")
             return
+        mode = "test" if payment_test else "live"
         order_id = uuid5(
             NAMESPACE_URL,
-            f"tudasudavpn:test:{bot_user.id}:{user_id}:{message.message_id}:{plan_id}:{revision}",
+            f"tudasudavpn:{mode}:{bot_user.id}:{user_id}:{message.message_id}:{plan_id}:{revision}",
         )
         try:
             await store.register(user_id)
             await asyncio.to_thread(
-                test_billing.create_order, order_id, user_id, plan_id, revision,
+                payment_billing.create_order, order_id, user_id, plan_id, revision,
                 f"https://t.me/{bot_user.username}",
             )
-            order = await asyncio.to_thread(test_billing.reconcile, order_id)
+            order = await asyncio.to_thread(payment_billing.reconcile, order_id)
         except OrderConflict:
             await message.answer(
                 "Заказ недоступен. Откройте актуальный список тарифов.",
@@ -2486,11 +2495,13 @@ async def main() -> None:
     engine = create_async_engine(
         os.environ["DATABASE_URL"], pool_pre_ping=True, hide_parameters=True,
     )
-    test_billing = None
+    payment_billing = None
     try:
         payment_test = payment_test_mode()
-        if payment_test and os.environ.get("BOT_YOOKASSA_TEST") == "1":
-            test_billing = billing_from_env()
+        mode = "TEST" if payment_test else "LIVE"
+        if (os.environ.get(f"BOT_YOOKASSA_{mode}") == "1"
+                and os.environ.get(f"YOOKASSA_{mode}_ENABLED") == "1"):
+            payment_billing = billing_from_env()
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
         control_cipher = Fernet(control_key) if control_key else None
@@ -2504,7 +2515,9 @@ async def main() -> None:
         )
         dispatcher.include_router(
             build_router(settings, BotStore(engine), cipher, control_cipher, freshness,
-                         subscription_links, test_billing=test_billing,
+                         subscription_links,
+                         test_billing=payment_billing if payment_test else None,
+                         live_billing=payment_billing if not payment_test else None,
                          payment_test=payment_test),
         )
         async with Bot(token=settings.bot_token) as bot:
@@ -2514,9 +2527,9 @@ async def main() -> None:
                 allowed_updates=dispatcher.resolve_used_update_types(),
             )
     finally:
-        if test_billing is not None:
-            test_billing.provider.http.close()
-            test_billing.engine.dispose()
+        if payment_billing is not None:
+            payment_billing.provider.http.close()
+            payment_billing.engine.dispose()
         await engine.dispose()
 
 
