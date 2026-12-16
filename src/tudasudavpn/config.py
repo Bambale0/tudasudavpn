@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Mapping
+from urllib.parse import quote
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -15,6 +16,11 @@ def decrypt_vless_config(cipher: Fernet, encrypted: bytes | None) -> str | None:
             and all(33 <= byte <= 126 for byte in config)):
         return config.decode("ascii")
     return None
+
+
+def branded_vless_uri(uri: str, title: str) -> str:
+    """Change only the display fragment; preserve the actual connection exactly."""
+    return uri.partition("#")[0] + "#" + quote(title, safe="")
 
 
 def parse_admin_ids(raw: str) -> frozenset[int]:

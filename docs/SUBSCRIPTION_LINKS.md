@@ -17,3 +17,13 @@ invalidates the old URL but does not replace a previously downloaded VPN key.
 Clients that accept standard VLESS subscription lists can refresh the
 Base64-encoded profile. Device-specific live tests are required before
 advertising compatibility.
+
+The default display title is `tuda suda VPN · 🇩🇪 Германия`. The admin content
+editor can change it under **Название VPN-профиля и страна**. Both direct
+VLESS keys (including QR) and the subscription response replace only the URI
+fragment. Subscription responses also send the UTF-8 title in a Base64
+`profile-title` header for compatible clients. Existing personal URLs,
+credentials, endpoint/query parameters and expiry remain unchanged. Clients
+may require a refresh or re-import to update a cached display name. The
+country is a display label set by the operator, not geolocation or routing;
+ensure it describes the deployed node before advertising the location.

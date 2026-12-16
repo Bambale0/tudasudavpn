@@ -27,10 +27,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from tudasudavpn.admin_drafts import AdminDrafts, DraftConflict
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
-from tudasudavpn.config import Settings, can_admin, decrypt_vless_config
+from tudasudavpn.config import Settings, branded_vless_uri, can_admin, decrypt_vless_config
 from tudasudavpn.content import (
     FAQ,
     INSTRUCTIONS,
+    PROFILE_TITLE,
     WELCOME,
     Content,
     ContentConflict,
@@ -475,6 +476,7 @@ def build_router(
         else:
             defaults = {
                 "welcome": WELCOME, "instructions": INSTRUCTIONS, "faq": FAQ,
+                "profile_title": PROFILE_TITLE,
                 "faq_button": "Частые вопросы",
                 **{f'{action.split(":", 1)[0]}_button': label for label, action in USER_BUTTONS},
                 **{guide_key: text for guide_key, (_, text) in GUIDES.items()},
@@ -1680,7 +1682,8 @@ def build_router(
         main_action = buttons[0]
         await answer_menu(
             message,
-            f"Моя подписка\n\n{subscription.plan_name}\n"
+            f"Моя подписка\n\n{await Content(store.engine).profile_title()}\n"
+            f"Тариф: {subscription.plan_name}\n"
             f"Статус: {status}\nДо {expiry:%d.%m.%Y %H:%M} UTC{notice}\n\n{guide}",
             keyboard_rows(
                 (main_action,), *paired_rows(*buttons[1:-1]), (HOME,),
@@ -1701,16 +1704,18 @@ def build_router(
                                       ("Поддержка", "support"), HOME),
             )
             return
+        title = await Content(store.engine).profile_title()
+        config = branded_vless_uri(config, title)
         if qr:
             data = await asyncio.to_thread(qr_png, config.encode("ascii"))
             await message.answer_photo(
                 BufferedInputFile(data, filename="vpn.png"), protect_content=True,
-                caption="Откройте этот код на одном устройстве и отсканируйте "
+                caption=f"{title}\n\nОткройте этот код на одном устройстве и отсканируйте "
                         "его в VPN-приложении на другом. Храните QR-код у себя.",
             )
         else:
             buttons = keyboard(("Как подключиться", "instructions"), ("Показать QR", "qr"))
-            await message.answer(**key_message(config, "Подключение VPN", buttons.inline_keyboard))
+            await message.answer(**key_message(config, title, buttons.inline_keyboard))
 
     @router.callback_query(F.data.regexp(
         r"\Avpn:(?:home|subscription|instructions|support|config|qr|trial|faq|"
@@ -2362,6 +2367,7 @@ def build_router(
             actions = keyboard(("Заменить ссылку", f"sub_link_rotate:{link.revision}"),
                                ("К подписке", "subscription"))
             await message.answer(
+                f"{await Content(store.engine).profile_title()}\n\n"
                 "Личная ссылка подписки\n\nНажмите «Скопировать ссылку» и добавьте её "
                 "в VPN-приложение как подписку. Храните ссылку у себя. Если она попала "
                 "к другому человеку, замените её здесь.",
