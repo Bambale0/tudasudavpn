@@ -1403,9 +1403,9 @@ def build_router(
         prefix = "admin:catalog" if admin else "catalog"
         buttons = []
         if not admin and test_billing is not None and lines:
-            guide = "Выберите тариф ниже. Бот подготовит ссылку тестовой оплаты через ЮKassa."
+            guide = "Выберите тариф ниже. Бот подготовит ссылку на оплату в ЮKassa."
             buttons.extend(
-                (f"Тестовая оплата · {plan.name[:35]}", f"test_pay:{plan.id:x}:{plan.revision:x}")
+                (f"Оформить · {plan.name[:35]}", f"test_pay:{plan.id:x}:{plan.revision:x}")
                 for plan in plans[:PAGE_SIZE]
             )
         if admin:
@@ -1467,7 +1467,7 @@ def build_router(
             return
         if order["status"] == "pending" and order["checkout_url"]:
             await message.answer(
-                f"Тестовый заказ готов\n\n{order['plan_name']} · "
+                f"Заказ готов к оплате\n\n{order['plan_name']} · "
                 f"{rub_text(order['amount_kopecks'])} ₽\n"
                 "Откройте страницу ЮKassa, чтобы продолжить.",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
@@ -1477,7 +1477,7 @@ def build_router(
             )
         elif order["status"] == "paid":
             await message.answer(
-                "ЮKassa подтвердила тестовую оплату. Проверьте доступ в разделе «Моя подписка».",
+                "ЮKassa подтвердила оплату. Проверьте доступ в разделе «Моя подписка».",
                 reply_markup=keyboard(("Моя подписка", "subscription")),
             )
         elif order["status"] == "canceled":
