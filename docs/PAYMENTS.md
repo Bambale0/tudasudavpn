@@ -25,6 +25,15 @@ same button on the same catalog message retries the same order. Open a new
 catalog to start another test order. Keep the existing payment and fulfillment
 workers running to observe the test payment and provision staging access.
 
+The shared catalog handler also supports initializing live RUB orders with
+`BOT_YOOKASSA_LIVE=1` and `YOOKASSA_MODE=live`, `YOOKASSA_LIVE_ENABLED=1`.
+This opt-in is off by default. It returns a provider-hosted HTTPS form, not a
+payment form in the bot. Use it only on a channel where this flow is permitted
+and after merchant, fulfillment and end-to-end gates pass. Old test callbacks
+are rejected in live mode and vice versa. A repeated click on the same
+catalog message reuses the order UUID; authenticated reconciliation remains
+the only source of payment success.
+
 Set `CHECKOUT_ORIGIN` to the public HTTPS origin and register its
 `/auth/telegram/callback` URL with BotFather. Put the Telegram Login client ID,
 client secret and a random session secret generated with at least 32 bytes
@@ -103,8 +112,10 @@ payment worker, webhook, storefront, bot and fulfillment services. Replace
 both YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY with the live shop's values;
 remove BOT_YOOKASSA_TEST=1. The live adapter requires a live_ secret and an
 authenticated provider response with test=false. Do not copy test secrets,
-orders or callbacks into the live shop. Use only the independent authenticated
-web checkout for RUB sales; the bot's test RUB buttons are disabled in live mode.
+orders or callbacks into the live shop. The independent authenticated web checkout remains available.
+The bot's test RUB buttons are disabled in live mode. The optional live catalog
+handler is controlled separately by BOT_YOOKASSA_LIVE; leave it disabled until
+the authorized channel and live release gates are verified.
 
 Before enabling live checkout, configure VPN_LIVE_FULFILLMENT_ENABLED=1 and
 an explicitly authorized VPN_LIVE_NODES_JSON pool (or VPN_LIVE_NODE_ID and
