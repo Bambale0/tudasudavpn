@@ -161,4 +161,6 @@ class Finance:
         )
         async with self.engine.connect() as db:
             totals = (await db.execute(report)).one()
-        return FinanceReport(start, end, *(int(value) for value in totals), test_mode=self.test_mode)
+        return FinanceReport(
+            start, end, *(int(value) for value in totals), test_mode=self.test_mode,
+        )
