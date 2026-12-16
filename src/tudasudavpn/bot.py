@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 from qrcode.image.pure import PyPNGImage
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from tudasudavpn.admin_dashboard import dashboard, display_rub
 from tudasudavpn.admin_drafts import AdminDrafts, DraftConflict
 from tudasudavpn.bot_store import BotStore, Plan, PlanConflict, PlanTerms
 from tudasudavpn.broadcasts import SEGMENTS, BroadcastConflict, Broadcasts
@@ -70,12 +71,13 @@ PAGE_SIZE = 8
 
 def keyboard_rows(
     *rows: tuple[tuple[str, str], ...],
-    primary: str | None = None, danger: str | None = None,
+    primary: str | None = None, danger: str | None = None, success: bool = False,
 ) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text=label, callback_data=f"vpn:{action}",
-            style="danger" if action == danger else "primary" if action == primary else None,
+            style=("danger" if action == danger else "primary" if action == primary
+                   else "success" if success else None),
         ) for label, action in row]
         for row in rows
     ])
@@ -135,11 +137,6 @@ async def answer_menu(message: Message, text: str, markup: InlineKeyboardMarkup)
 
 HOME = ("Главное меню", "home")
 ADMIN_HOME = ("Админ-меню", "admin")
-ADMIN_INTRO = (
-    "Управление tuda suda VPN\n\n"
-    "В «Сводке» видны основные показатели. В «На проверке» — операции, "
-    "которые требуют внимания."
-)
 USER_BUTTONS = (
     ("Тарифы", "catalog:0"),
     ("Моя подписка", "subscription"),
@@ -148,15 +145,15 @@ USER_BUTTONS = (
     ("Новости", "news"),
 )
 ADMIN_MENU = keyboard_rows(
-    (("Сводка", "admin:overview"),),
+    (("👥 Клиенты", "admin:users:0"), ("🔑 Управление ключами", "admin:keys")),
+    (("💰 Финансы", "admin:finance:day"), ("📊 Статистика", "admin:overview")),
+    (("💎 Тарифы", "admin:catalog:0"), ("🖥 Серверы", "admin:nodes:0")),
+    (("🎁 Промокоды", "admin:promos"), ("📣 Рассылка", "admin:broadcasts")),
+    (("💬 Поддержка", "admin:tickets:0"), ("🔔 Уведомления", "admin:notices")),
+    (("🧑‍💻 Мастера", "admin:masters"), ("⚙️ Настройки", "admin:settings")),
     (("На проверке", "admin:reviews:0"), ("Очереди", "admin:queues")),
-    (("Пользователи", "admin:users:0"), ("VPN-серверы", "admin:nodes:0")),
-    (("Тарифы", "admin:catalog:0"), ("Финансы", "admin:finance:day")),
-    (("Промокоды", "admin:promos"), ("Приглашения", "admin:referrals:0")),
-    (("Пробный доступ", "admin:trial"), ("Обращения", "admin:tickets:0")),
-    (("Рассылки", "admin:broadcasts"), ("Уведомления", "admin:notices")),
-    (("Редактор бота", "admin:content"), HOME),
-    primary="admin:overview",
+    (("🔄 Обновить", "admin"), HOME),
+    success=True,
 )
 
 
@@ -271,6 +268,25 @@ def build_router(
                 )
             await show_home(message, actor.id)
 
+    async def show_admin(message: Message, first_name: str) -> None:
+        stats = await dashboard(
+            store.engine, test_mode=payment_test, freshness=node_freshness,
+        )
+        name = " ".join(first_name.split())[:64] or "администратор"
+        await answer_menu(
+            message,
+            "⚙️ Панель администратора\n\n"
+            f"Добро пожаловать, {name}!\n\n"
+            f"👥 Всего клиентов: {stats.users}\n"
+            f"🟢 Активных подписок: {stats.active}\n"
+            f"🔴 Истекших подписок: {stats.expired}\n"
+            f"💰 Выручка за сегодня: {display_rub(stats.today_gross)} ₽\n"
+            f"💳 Выручка за месяц: {display_rub(stats.month_gross)} ₽\n"
+            f"🖥 Серверы: {stats.healthy_nodes} из {stats.total_nodes} на связи\n\n"
+            "Выручка до возвратов · UTC",
+            ADMIN_MENU,
+        )
+
     @router.message(Command("admin"))
     async def admin(message: Message) -> None:
         actor = message.from_user
@@ -279,7 +295,7 @@ def build_router(
         if not can_admin(actor.id, message.chat.type, settings.admin_ids):
             await message.answer("Доступ запрещён.")
             return
-        await answer_menu(message, ADMIN_INTRO, ADMIN_MENU)
+        await show_admin(message, actor.first_name)
 
     async def show_referrals(message: Message, offset: int = 0):
         service = Referrals(store.engine, test_mode=payment_test)
@@ -1753,7 +1769,7 @@ def build_router(
         r"admin:d(?:save|cancel):[0-9a-f]{32}|admin:bnew:(?:all|active|inactive)|"
         r"sub_link|sub_link_(?:rotate|confirm):[0-9]{1,19}|"
         r"key_(?:reissue|confirm):[0-9]{1,19}|"
-        r"admin|admin:overview|admin:queues|admin:reviews:[0-9]{1,9}|"
+        r"admin|admin:(?:overview|keys|masters|settings|queues)|admin:reviews:[0-9]{1,9}|"
         r"admin:promos|admin:broadcasts|admin:bc(?:go|stop)?:[0-9a-f]{32}|"
         r"admin:trial|admin:notices(?::(?:payment|ready|reminder|expired|support_reply))?|"
         r"admin:finance(?:csv)?:(?:day|week|month)|"
@@ -1790,7 +1806,38 @@ def build_router(
         if action == "home":
             await show_home(message, user_id)
         elif action == "admin":
-            await answer_menu(message, ADMIN_INTRO, ADMIN_MENU)
+            await show_admin(message, callback.from_user.first_name)
+        elif action == "admin:keys":
+            await answer_menu(
+                message,
+                "🔑 Управление ключами\n\n"
+                "Выберите клиента, чтобы выдать, продлить или отозвать доступ. "
+                "Незавершённые операции доступны в очередях.",
+                keyboard_rows(
+                    (("👥 Клиенты", "admin:users:0"), ("🔎 Поиск", "admin:find")),
+                    (("На проверке", "admin:reviews:0"), ("Очереди", "admin:queues")),
+                    (ADMIN_HOME,),
+                ),
+            )
+        elif action == "admin:masters":
+            await answer_menu(
+                message, "🧑‍💻 Мастера\n\nВыберите действие. Изменения требуют подтверждения.",
+                keyboard_rows(
+                    (("Создать тариф", "admin:new"), ("Создать промокод", "admin:promo_new")),
+                    (("Выдать доступ", "admin:find"), ("Добавить расход", "admin:expense_new")),
+                    (("Создать рассылку", "admin:broadcasts"),),
+                    (ADMIN_HOME,),
+                ),
+            )
+        elif action == "admin:settings":
+            await answer_menu(
+                message, "⚙️ Настройки\n\nУправляйте содержимым бота и правилами доступа.",
+                keyboard_rows(
+                    (("Редактор бота", "admin:content"), ("Пробный доступ", "admin:trial")),
+                    (("Приглашения", "admin:referrals:0"), ("Уведомления", "admin:notices")),
+                    (ADMIN_HOME,),
+                ),
+            )
         elif action == "referral":
             service = Referrals(store.engine, test_mode=payment_test)
             await store.register(user_id)
@@ -2107,14 +2154,24 @@ def build_router(
                 await message.answer("Рассылка недоступна или срок подтверждения истёк.",
                                      reply_markup=keyboard(("Рассылки", "admin:broadcasts")))
         elif action == "admin:overview":
-            overview = await store.overview()
+            overview = await dashboard(
+                store.engine, test_mode=payment_test, freshness=node_freshness,
+            )
             await answer_menu(
                 message,
-                f"Сводка\n\nПользователи: {overview.users}\n"
+                f"📊 Статистика\n\nПользователи: {overview.users}\n"
                 f"Опубликованные тарифы: {overview.published_plans}\n"
-                f"Активные подписки: {overview.active_subscriptions}",
-                keyboard_rows((("Очереди", "admin:queues"), ("VPN-серверы", "admin:nodes:0")),
-                              (ADMIN_HOME,)),
+                f"Активные подписки: {overview.active}\n"
+                f"Истекшие подписки: {overview.expired}\n"
+                f"Выручка сегодня: {display_rub(overview.today_gross)} ₽\n"
+                f"Выручка за месяц: {display_rub(overview.month_gross)} ₽\n"
+                f"Серверы на связи: {overview.healthy_nodes}/{overview.total_nodes}\n"
+                "Выручка до возвратов · UTC",
+                keyboard_rows(
+                    (("Финансы", "admin:finance:day"), ("Клиенты", "admin:users:0")),
+                    (("Очереди", "admin:queues"), ("VPN-серверы", "admin:nodes:0")),
+                    (ADMIN_HOME,),
+                ),
             )
         elif action == "admin:queues":
             await show_queues(message)
