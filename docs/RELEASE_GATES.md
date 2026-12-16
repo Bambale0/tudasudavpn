@@ -47,7 +47,7 @@ prove the deployed Telegram bot, Xray REALITY or physical device flows.
    document DNS/IPv6 behavior, restart and reconnect.
 6. If any gate fails, stop new writes, preserve logs and the current data,
    return to the last verified compatible release. Migration 0027 is
-   intentionally not downgradeable; restore a backup only if no intervening
+   and migration 0030 are intentionally not downgradeable; restore a backup only if no intervening
    business records would be lost, otherwise reconcile/fix forward.
 7. Document measured limits, on-call ownership, alerting, off-host backups
    and remaining known issues. No commercial launch while any P0 gate fails.
@@ -58,8 +58,8 @@ A real authorized YooKassa test shop and public HTTPS return/OAuth origin,
 test payment/refund/reconciliation smoke, receipt/fiscalization and policy
 review, operational review of partial refunds/disputes and referral clawback,
 and production credential/configuration review remain gates. The current
-adapter deliberately accepts only test payments. A live adapter is a separate
-reviewed change, not an environment-variable shortcut. In-Telegram digital
+adapter supports explicit test/live scope. Live activation still requires the
+approved node pool and the cutover procedure in PAYMENTS.md. In-Telegram digital
 sales must follow the Telegram Stars requirement. No live sales before approval.
 
 Operators can inspect **На проверке** in the private admin menu: unresolved
