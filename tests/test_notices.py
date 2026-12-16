@@ -1,18 +1,36 @@
 import asyncio
 import os
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from tudasudavpn import notice_worker
 from tudasudavpn.bot_store import metadata, plans, subscriptions, users
 from tudasudavpn.notice_worker import NoticeWorker
 from tudasudavpn.notices import KINDS, NoticeConflict, jobs, rules
 from tudasudavpn.payments import orders, outbox
 from tudasudavpn.support import Support, messages
+
+
+def test_notice_worker_starts_with_environment_settings(monkeypatch):
+    monkeypatch.setenv("SERVICE_NOTICES_ENABLED", "1")
+    monkeypatch.setenv("SERVICE_NOTICES_RATE", "5")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://synthetic/db")
+    monkeypatch.setenv("BOT_TOKEN", "12345:synthetic")
+    monkeypatch.setenv("ADMIN_IDS", "123")
+    engine = Mock(dispose=AsyncMock())
+    run = AsyncMock()
+    monkeypatch.setattr(notice_worker, "create_async_engine", Mock(return_value=engine))
+    monkeypatch.setattr(NoticeWorker, "run", run)
+
+    asyncio.run(notice_worker.main())
+
+    run.assert_awaited_once_with(5)
+    engine.dispose.assert_awaited_once()
 
 
 def test_notice_delivery_observes_distinct_events_renewals_and_refunds():

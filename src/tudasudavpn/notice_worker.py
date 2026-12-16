@@ -124,7 +124,7 @@ class NoticeWorker:
 async def main():
     if os.environ.get("SERVICE_NOTICES_ENABLED") != "1":
         raise RuntimeError("Service notice worker disabled")
-    settings = Settings.from_env()
+    settings = Settings.from_env(os.environ)
     rate = int(os.environ.get("SERVICE_NOTICES_RATE", "5"))
     engine = create_async_engine(os.environ["DATABASE_URL"], hide_parameters=True)
     try:
