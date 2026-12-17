@@ -258,6 +258,7 @@ def test_admin_checks_every_entry_point():
             assert (await client.send("/admin"))[0].text == "Доступ запрещён."
             assert await client.send("/admin", user=ADMIN, chat_type="group", chat_id=-1) == []
             for action in ("vpn:admin", "vpn:admin:overview", "vpn:admin:catalog:0",
+                           "vpn:admin:keys", "vpn:admin:masters", "vpn:admin:settings",
                            "vpn:admin:reviews:0", "vpn:admin:queues",
                            "vpn:admin:notices", "vpn:admin:notices:reminder", "vpn:admin:trial"):
                 for context in (
@@ -362,6 +363,7 @@ def test_private_menu_with_postgres(database_url):
                 await connection.execute(sa.schema.CreateSchema(schema))
             async with isolated.begin() as connection:
                 await connection.run_sync(metadata.create_all)
+                await connection.run_sync(control_metadata.create_all)
                 await connection.execute(plans.insert(), [
                     {"name": f"Тариф {i}", "price_stars": i + 1, "duration_days": 10,
                      "price_kopecks": 100000 * (i + 1) if i < 9 else None,
@@ -453,11 +455,75 @@ def test_private_menu_with_postgres(database_url):
                 forbidden, = await client.send("vpn:qr", chat_type="group", chat_id=-1)
                 assert forbidden.show_alert
 
+                now = datetime.now(timezone.utc)
+                async with isolated.begin() as connection:
+                    await connection.execute(subscriptions.insert().values(
+                        user_id=SECOND_USER, plan_name="Expired",
+                        expires_at=now - timedelta(days=1),
+                    ))
+                    plan_id = await connection.scalar(sa.select(plans.c.id).limit(1))
+                    await connection.execute(orders.insert(), [
+                        {"id": uuid4(), "user_id": USER, "plan_id": plan_id,
+                         "plan_revision": 1, "plan_name": "Example", "duration_days": 30,
+                         "amount_kopecks": amount, "status": status, "paid_at": paid_at,
+                         "return_url": "https://example.invalid", "provider_test": test,
+                         "provider_shop_id": "test-shop" if test else "live-shop"}
+                        for amount, status, paid_at, test in (
+                            (150000, "paid", now, True), (250000, "paid", now, False),
+                            (999999, "pending", None, False),
+                            (999999, "paid", now - timedelta(days=40), False),
+                        )
+                    ])
+                    await connection.execute(nodes.insert(), [
+                        {"id": uuid4(), "token_digest": bytes([i]) * 32,
+                         "test_fulfillment": test, "desired_revision": 1,
+                         "applied_revision": applied, "snapshot": b"synthetic",
+                         "last_seen": seen, "last_ack_at": seen}
+                        for i, test, applied, seen in (
+                            (1, True, 1, now), (2, False, 1, now),
+                            (3, False, 0, now - timedelta(minutes=5)),
+                        )
+                    ])
                 admin, = await client.send("/admin", user=ADMIN)
                 admin_rows = admin.reply_markup.inline_keyboard
-                assert [len(row) for row in admin_rows] == [1, 2, 2, 2, 2, 2, 2, 2]
-                assert admin_rows[0][0].callback_data == "vpn:admin:overview"
-                assert admin_rows[0][0].style == "primary"
+                assert [len(row) for row in admin_rows] == [2] * 8
+                assert [b.text for row in admin_rows[:6] for b in row] == [
+                    "👥 Клиенты", "🔑 Управление ключами",
+                    "💰 Финансы", "📊 Статистика",
+                    "💎 Тарифы", "🖥 Серверы",
+                    "🎁 Промокоды", "📣 Рассылка",
+                    "💬 Поддержка", "🔔 Уведомления",
+                    "🧑‍💻 Мастера", "⚙️ Настройки",
+                ]
+                assert all(b.style == "success" for row in admin_rows[:6] for b in row)
+                assert "Добро пожаловать, Test!" in admin.text
+                assert "Всего клиентов: 2" in admin.text
+                assert "Активных подписок: 1" in admin.text
+                assert "Истекших подписок: 1" in admin.text
+                assert "Выручка за сегодня: 1 500 ₽" in admin.text
+                assert "Выручка за месяц: 1 500 ₽" in admin.text
+                assert "Серверы: 1 из 1" in admin.text
+                _, returned = await client.send("vpn:admin", user=ADMIN)
+                assert returned.text == admin.text
+                assert returned.reply_markup == admin.reply_markup
+                for route, expected in (
+                    ("keys", {"vpn:admin:users:0", "vpn:admin:find"}),
+                    ("masters", {"vpn:admin:new", "vpn:admin:promo_new"}),
+                    ("settings", {"vpn:admin:content", "vpn:admin:trial",
+                                  "vpn:admin:referrals:0"}),
+                ):
+                    _, section = await client.send(f"vpn:admin:{route}", user=ADMIN)
+                    assert expected <= {
+                        b.callback_data for row in section.reply_markup.inline_keyboard
+                        for b in row
+                    }
+                live_client = telegram(bot, store, cipher, payment_test=False)
+                live_admin, = await live_client.send("/admin", user=ADMIN)
+                assert "Выручка за сегодня: 2 500 ₽" in live_admin.text
+                assert "Выручка за месяц: 2 500 ₽" in live_admin.text
+                assert "Серверы: 1 из 2" in live_admin.text
+                assert live_admin.reply_markup == admin.reply_markup
+                client = telegram(bot, store, cipher)
                 _, overview = await client.send("vpn:admin:overview", user=ADMIN)
                 assert "Пользователи: 2" in overview.text
                 assert "Опубликованные тарифы: 10" in overview.text
