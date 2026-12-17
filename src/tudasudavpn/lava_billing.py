@@ -9,7 +9,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from tudasudavpn.bot_store import metadata, users
 from tudasudavpn.lava_top import AmbiguousInvoice, LavaTop
-from tudasudavpn.payments import Billing, OrderConflict, Payment, PaymentError, orders
+from tudasudavpn.payments import Billing, OrderConflict, Payment, orders
 
 log = logging.getLogger(__name__)
 POLL_INTERVAL = timedelta(seconds=15)
