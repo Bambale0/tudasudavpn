@@ -44,12 +44,14 @@ from tudasudavpn.customer_admin import AccessConflict, CustomerAdmin
 from tudasudavpn.device_guides import DEVICE_GUIDE_ROWS, GUIDE_ROUTE_PATTERN, GUIDES, ROUTER_GUIDES
 from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
 from tudasudavpn.key_message import key_message
+from tudasudavpn.lava_billing import LavaBilling
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict, metrics_text
 from tudasudavpn.notices import LABELS, MAX_OFFSET_HOURS, NoticeConflict, Notices, validate_notice
 from tudasudavpn.operations import KINDS as REVIEW_KINDS
 from tudasudavpn.operations import REASONS as REVIEW_REASONS
 from tudasudavpn.operations import Operations, queue_text
+from tudasudavpn.payment_registry import lava_from_env
 from tudasudavpn.payments import (
     Billing,
     OrderConflict,
@@ -216,11 +218,14 @@ def build_router(
     test_billing: Billing | None = None,
     payment_test: bool = True,
     live_billing: Billing | None = None,
+    lava_billing: LavaBilling | None = None,
 ) -> Router:
     router = Router()
     payment_billing = test_billing if payment_test else live_billing
     if not payment_test and live_billing is not None and live_billing.test_mode is not False:
         raise ValueError("Live checkout requires live billing")
+    if payment_test and lava_billing is not None:
+        raise ValueError("Lava checkout requires live mode")
     payment_action = "test_pay" if payment_test else "live_pay"
     def customer_admin() -> CustomerAdmin:
         return CustomerAdmin(store.engine, control_cipher)
@@ -1081,6 +1086,117 @@ def build_router(
             )
         raise DraftConflict
 
+    async def show_lava_order(message: Message, order) -> None:
+        if order["status"] == "paid":
+            await message.answer(
+                "Lava.top подтвердила оплату. Доступ появится в разделе «Моя подписка».",
+                reply_markup=keyboard(("Моя подписка", "subscription")),
+            )
+            return
+        if order["status"] == "canceled":
+            await message.answer("Lava.top сообщила об отмене платежа.",
+                                 reply_markup=keyboard(("Тарифы", "catalog:0")))
+            return
+        buttons = []
+        if order["status"] == "pending" and order["checkout_url"]:
+            buttons.append([InlineKeyboardButton(
+                text="Открыть Lava.top", url=order["checkout_url"], style="primary",
+            )])
+        buttons.append([InlineKeyboardButton(
+            text="Проверить оплату", callback_data=f"vpn:lava_check:{order['id'].hex}",
+        )])
+        if order["status"] == "pending":
+            status = "Автопроверка каждые 15 секунд в течение 5 минут."
+        else:
+            status = ("Заказ требует сверки. Если вы оплатили, нажмите «Проверить оплату». "
+                      "Повторный счёт не создаётся.")
+        await message.answer(
+            f"{order['plan_name']} · {rub_text(order['amount_kopecks'])} ₽\n\n{status}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), protect_content=True,
+        )
+
+    @router.callback_query(F.data.regexp(
+        r"\Avpn:lava_pay:[0-9a-f]{1,16}:[0-9a-f]{1,16}\Z",
+    ))
+    async def lava_payment(callback: CallbackQuery) -> None:
+        message, user_id = callback.message, callback.from_user.id
+        if (lava_billing is None or not isinstance(message, Message)
+                or not is_private(message, user_id)):
+            await callback.answer("Доступ запрещён.", show_alert=True)
+            return
+        await callback.answer()
+        bot_user = await callback.bot.get_me()
+        if not bot_user.username:
+            return
+        _, _, raw_plan, raw_revision = callback.data.split(":")
+        plan_id, revision = int(raw_plan, 16), int(raw_revision, 16)
+        if not 0 < plan_id < 2**63 or not 0 < revision < 2**63:
+            return
+        order_id = uuid5(
+            NAMESPACE_URL,
+            f"tudasudavpn:lava:live:{bot_user.id}:{user_id}:"
+            f"{message.message_id}:{plan_id}:{revision}",
+        )
+        try:
+            await store.register(user_id)
+            order = await asyncio.to_thread(
+                lava_billing.create_order, order_id, user_id, plan_id, revision,
+                f"https://t.me/{bot_user.username}",
+            )
+        except PaymentError:
+            await message.answer("Заказ недоступен. Откройте актуальный список тарифов.")
+            return
+        if order["status"] != "creating":
+            await show_lava_order(message, order)
+            return
+        await message.answer(
+            f"Оплата Lava.top · {order_id.hex}\n"
+            f"{order['plan_name']} · {rub_text(order['amount_kopecks'])} ₽\n\n"
+            "Ответьте на это сообщение своим email для оформления оплаты в Lava.top.",
+            reply_markup=ForceReply(input_field_placeholder="Ваш email"),
+        )
+
+    @router.message(F.text, F.reply_to_message,
+                    F.reply_to_message.text.startswith("Оплата Lava.top · "))
+    async def lava_email(message: Message) -> None:
+        actor, reply = message.from_user, message.reply_to_message
+        if (lava_billing is None or actor is None or not is_private(message, actor.id)
+                or reply is None or reply.from_user is None
+                or reply.from_user.id != message.bot.id):
+            return
+        try:
+            header = reply.text.splitlines()[0]
+            order_id = UUID(hex=header.removeprefix("Оплата Lava.top · "))
+            order = await asyncio.to_thread(lava_billing.order, order_id)
+            if order is None or order["user_id"] != actor.id:
+                return
+            email = (message.text or "").strip()
+            lava_billing.client.validate_email(email)
+            order = await asyncio.to_thread(lava_billing.start_invoice, order_id, email)
+        except ValueError:
+            await message.answer("Укажите корректный email в ответе на исходный запрос.")
+            return
+        except PaymentError:
+            await message.answer("Не удалось создать счёт. Проверьте заказ позже.")
+            return
+        await show_lava_order(message, order)
+
+    @router.callback_query(F.data.regexp(r"\Avpn:lava_check:[0-9a-f]{32}\Z"))
+    async def lava_check(callback: CallbackQuery) -> None:
+        message, user_id = callback.message, callback.from_user.id
+        if (lava_billing is None or not isinstance(message, Message)
+                or not is_private(message, user_id)):
+            await callback.answer("Доступ запрещён.", show_alert=True)
+            return
+        order_id = UUID(hex=callback.data.rsplit(":", 1)[1])
+        await callback.answer("Проверяем оплату…")
+        try:
+            order = await asyncio.to_thread(lava_billing.manual_check, order_id, user_id)
+        except PaymentError:
+            await message.answer("Сверка пока недоступна. Повторите позднее.")
+            return
+        await show_lava_order(message, order)
+
     @router.message(F.text, ~F.text.startswith("/"), F.reply_to_message)
     async def guided_input(message: Message):
         actor, reply = message.from_user, message.reply_to_message
@@ -1514,8 +1630,15 @@ def build_router(
         buttons = []
         if not admin and payment_billing is not None and lines:
             guide = "Выберите тариф ниже. Бот подготовит ссылку на оплату в ЮKassa."
+            label = "ЮKassa" if lava_billing is not None else "Оформить"
             buttons.extend(
-                (f"Оформить · {plan.name[:35]}", f"{payment_action}:{plan.id:x}:{plan.revision:x}")
+                (f"{label} · {plan.name[:35]}", f"{payment_action}:{plan.id:x}:{plan.revision:x}")
+                for plan in plans[:PAGE_SIZE]
+            )
+        if not admin and lava_billing is not None and lines:
+            guide = "Выберите тариф и способ оплаты. Для Lava.top потребуется email."
+            buttons.extend(
+                (f"Lava.top · {plan.name[:35]}", f"lava_pay:{plan.id:x}:{plan.revision:x}")
                 for plan in plans[:PAGE_SIZE]
             )
         if admin:
@@ -2553,12 +2676,15 @@ async def main() -> None:
         os.environ["DATABASE_URL"], pool_pre_ping=True, hide_parameters=True,
     )
     payment_billing = None
+    lava_billing = None
     try:
         payment_test = payment_test_mode()
         mode = "TEST" if payment_test else "LIVE"
         if (os.environ.get(f"BOT_YOOKASSA_{mode}") == "1"
                 and os.environ.get(f"YOOKASSA_{mode}_ENABLED") == "1"):
             payment_billing = billing_from_env()
+        if not payment_test and os.environ.get("BOT_LAVA_LIVE") == "1":
+            lava_billing = lava_from_env()
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
         control_cipher = Fernet(control_key) if control_key else None
@@ -2575,7 +2701,7 @@ async def main() -> None:
                          subscription_links,
                          test_billing=payment_billing if payment_test else None,
                          live_billing=payment_billing if not payment_test else None,
-                         payment_test=payment_test),
+                         payment_test=payment_test, lava_billing=lava_billing),
         )
         async with Bot(token=settings.bot_token) as bot:
             await dispatcher.start_polling(
@@ -2587,6 +2713,9 @@ async def main() -> None:
         if payment_billing is not None:
             payment_billing.provider.http.close()
             payment_billing.engine.dispose()
+        if lava_billing is not None:
+            lava_billing.http.close()
+            lava_billing.engine.dispose()
         await engine.dispose()
 
 
