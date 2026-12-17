@@ -24,6 +24,8 @@ from tudasudavpn.checkout import (
     telegram_login,
 )
 from tudasudavpn.checkout import create_app as checkout_app
+from tudasudavpn.lava_billing import LavaBilling, attempts
+from tudasudavpn.lava_top import LavaTop
 from tudasudavpn.payment_api import create_app
 from tudasudavpn.payments import (
     Billing,
@@ -446,3 +448,111 @@ def test_yookassa_cannot_reconcile_lava_orders_even_in_same_shop_scope(setup):
     with billing.engine.connect() as db:
         assert db.scalar(sa.select(orders.c.status).where(orders.c.id == order_id)) == "creating"
         assert db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 0
+
+
+def test_lava_first_check_after_15_seconds_and_stop_after_five_minutes(setup):
+    yookassa, _, _, plan_id = setup
+    order_id, invoice_id = uuid4(), uuid4()
+    calls = []
+    state = {"status": "IN_PROGRESS", "amount": "990.00"}
+
+    def remote(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            return httpx.Response(201, json={
+                "id": str(invoice_id), "status": "new",
+                "paymentUrl": "https://checkout.example.invalid",
+            })
+        return httpx.Response(200, json={
+            "id": str(invoice_id), "type": "INVOICE", "status": state["status"],
+            "clientUtm": {"utm_content": str(order_id)},
+            "receipt": {"amount": state["amount"], "currency": "RUB"},
+        })
+
+    client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
+    lava = LavaBilling(yookassa.engine, client, "merchant", uuid4())
+    try:
+        lava.create_order(order_id, 123, plan_id, 1, "https://shop.example.invalid")
+        assert lava.run_due() == 0
+        order = lava.start_invoice(order_id, "buyer@example.invalid")
+        assert order["status"] == "pending"
+        with lava.engine.connect() as db:
+            created = db.scalar(sa.select(attempts.c.invoice_created_at))
+        assert order["next_check"] == created + timedelta(seconds=15)
+        assert lava.run_due() == 0
+        assert lava.manual_check(order_id, 123)["status"] == "pending"
+        with pytest.raises(OrderConflict):
+            lava.manual_check(order_id, 456)
+        lava.start_invoice(order_id, "buyer@example.invalid")
+        assert calls == ["POST"]
+        with lava.engine.begin() as db:
+            db.execute(orders.update().where(orders.c.id == order_id).values(
+                next_check=sa.func.now() - timedelta(seconds=1),
+            ))
+        assert lava.run_due() == 1
+        assert calls == ["POST", "GET"]
+        assert lava.run_due() == 0
+        with lava.engine.begin() as db:
+            db.execute(attempts.update().where(attempts.c.order_id == order_id).values(
+                invoice_created_at=sa.func.now() - timedelta(minutes=5, seconds=1),
+            ))
+            db.execute(orders.update().where(orders.c.id == order_id).values(
+                next_check=sa.func.now() - timedelta(seconds=1),
+            ))
+        assert lava.run_due() == 0
+        assert lava.order(order_id)["status"] == "review"
+        assert calls == ["POST", "GET"]
+        state["status"] = "COMPLETED"
+        assert lava.manual_check(order_id, 123)["status"] == "paid"
+        assert lava.manual_check(order_id, 123)["status"] == "paid"
+        assert calls == ["POST", "GET", "GET"]
+        with lava.engine.connect() as db:
+            assert db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 1
+        assert yookassa.order(order_id) is None
+    finally:
+        client.http.close()
+
+
+def test_lava_recovers_lost_post_by_api_without_duplicate_invoice(setup):
+    yookassa, _, _, plan_id = setup
+    order_id, invoice_id, offer = uuid4(), uuid4(), uuid4()
+    calls = []
+    observed = {
+        "id": str(invoice_id), "type": "INVOICE", "status": "COMPLETED",
+        "clientUtm": {"utm_content": str(order_id)},
+        "receipt": {"amount": "990.00", "currency": "RUB"},
+    }
+
+    def remote(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "POST":
+            raise httpx.ReadTimeout("lost response")
+        if request.url.path == "/api/v2/invoices":
+            return httpx.Response(200, json={
+                "items": [observed], "total": 1, "page": 1, "size": 50,
+            })
+        return httpx.Response(200, json=observed)
+
+    client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
+    lava = LavaBilling(yookassa.engine, client, "merchant", offer)
+    try:
+        lava.create_order(order_id, 123, plan_id, 1, "https://shop.example.invalid")
+        assert lava.start_invoice(order_id, "buyer@example.invalid")["status"] == "review"
+        # Another process must not retry the ambiguous POST.
+        restarted = LavaBilling(yookassa.engine, client, "merchant", offer)
+        restarted.start_invoice(order_id, "buyer@example.invalid")
+        with lava.engine.begin() as db:
+            db.execute(orders.update().where(orders.c.id == order_id).values(
+                next_check=sa.func.now() - timedelta(seconds=1),
+            ))
+        assert restarted.run_due() == 1
+        assert restarted.order(order_id)["status"] == "paid"
+        assert restarted.order(order_id)["provider_id"] == invoice_id
+        assert calls == [
+            ("POST", "/api/v3/invoice"), ("GET", "/api/v2/invoices"),
+            ("GET", f"/api/v2/invoices/{invoice_id}"),
+        ]
+        with lava.engine.connect() as db:
+            assert db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 1
+    finally:
+        client.http.close()
