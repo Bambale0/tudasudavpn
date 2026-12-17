@@ -232,6 +232,8 @@ class YooKassa:
 
 
 class Billing:
+    provider_name = "yookassa"
+
     def __init__(self, engine: Engine, provider: YooKassa):
         self.engine = engine
         self.provider = provider
@@ -242,11 +244,11 @@ class Billing:
         shop = orders.c.provider_shop_id == self.shop_id
         if self.test_mode:
             shop = sa.or_(shop, orders.c.provider_shop_id.is_(None))
-        return sa.and_(orders.c.provider_name == "yookassa",
+        return sa.and_(orders.c.provider_name == self.provider_name,
                        orders.c.provider_test == self.test_mode, shop)
 
     def matches(self, row) -> bool:
-        return (row["provider_name"] == "yookassa"
+        return (row["provider_name"] == self.provider_name
                 and row["provider_test"] is self.test_mode
                 and (row["provider_shop_id"] == self.shop_id
                      or (self.test_mode and row["provider_shop_id"] is None)))
@@ -292,6 +294,7 @@ class Billing:
                 db.execute(insert(orders).values(
                     id=order_id, user_id=user_id, plan_id=plan_id, plan_revision=revision,
                     access_epoch=customer.access_epoch,
+                    provider_name=self.provider_name,
                     provider_test=self.test_mode, provider_shop_id=self.shop_id,
                     plan_name=plan["name"], duration_days=plan["duration_days"] + bonus_days,
                     amount_kopecks=plan["price_kopecks"] - discount, return_url=return_url,
@@ -320,7 +323,7 @@ class Billing:
         count, own = db.execute(sa.select(
             sa.func.count(), sa.func.count().filter(orders.c.user_id == user_id),
         ).where(orders.c.promo_code == code, orders.c.status != "canceled",
-                self.scope())).one()
+                orders.c.provider_test == self.test_mode)).one()
         if own or count >= promo["max_orders"]:
             raise OrderConflict("Promotion unavailable")
         price = plan["price_kopecks"]
@@ -481,7 +484,9 @@ def billing_from_env() -> Billing:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    billing = billing_from_env()
+    from tudasudavpn.payment_registry import billing_registry_from_env
+
+    billing = billing_registry_from_env()
     interval = int(os.environ.get("PAYMENT_POLL_SECONDS", "15"))
     if not 1 <= interval <= 3600:
         raise ValueError("Invalid payment polling interval")
@@ -490,8 +495,7 @@ def main() -> None:
             billing.run_due()
             time.sleep(interval)
     finally:
-        billing.provider.http.close()
-        billing.engine.dispose()
+        billing.close()
 
 
 if __name__ == "__main__":
