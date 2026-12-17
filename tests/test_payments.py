@@ -427,3 +427,22 @@ def test_hosted_checkout_binds_provider_order_to_verified_telegram_user(setup):
     gateway.refunded = "990.00"
     billing.verify_notification(gateway.id)
     assert "Платёж полностью возвращён" in customer.get(f"/orders/{payment_order_id}").text
+
+
+def test_yookassa_cannot_reconcile_lava_orders_even_in_same_shop_scope(setup):
+    billing, gateway, order_id, _ = setup
+    with billing.engine.begin() as db:
+        db.execute(orders.update().where(orders.c.id == order_id).values(
+            provider_name="lava_top",
+        ))
+    assert billing.order(order_id) is None
+    assert billing.reconcile(order_id) is None
+    assert billing.run_due() == 0
+    assert gateway.keys == []
+    gateway.order = str(order_id)
+    gateway.status = "succeeded"
+    with pytest.raises(OrderConflict):
+        billing.verify_notification(gateway.id)
+    with billing.engine.connect() as db:
+        assert db.scalar(sa.select(orders.c.status).where(orders.c.id == order_id)) == "creating"
+        assert db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 0
