@@ -1,0 +1,207 @@
+"""Lava.top: durable, polling-only integration with the shared payment outbox."""
+
+import logging
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert
+
+from tudasudavpn.bot_store import metadata, users
+from tudasudavpn.lava_top import AmbiguousInvoice, LavaTop
+from tudasudavpn.payments import Billing, OrderConflict, Payment, PaymentError, orders
+
+log = logging.getLogger(__name__)
+POLL_INTERVAL = timedelta(seconds=15)
+POLL_WINDOW = timedelta(minutes=5)
+attempts = sa.Table(
+    "lava_invoice_attempts", metadata,
+    sa.Column("order_id", sa.ForeignKey(orders.c.id), primary_key=True),
+    sa.Column("offer_id", sa.Uuid(), nullable=False),
+    sa.Column("started_at", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+    sa.Column("invoice_created_at", sa.DateTime(timezone=True)),
+)
+
+
+class LavaBilling(Billing):
+    provider_name = "lava_top"
+    test_mode = False
+
+    def __init__(self, engine, client: LavaTop, merchant: str, offer: UUID):
+        if not 1 <= len(merchant) <= 64 or not merchant.isascii():
+            raise ValueError("Lava merchant scope required")
+        self.engine = engine
+        self.client = client
+        self.provider = self
+        self.http = client.http
+        self.shop_id = merchant
+        self.offer = offer
+
+    def start_invoice(self, order_id: UUID, email: str):
+        """One irreversible POST claim per order; never replay a lost response."""
+        self.client.validate_email(email)
+        with self.engine.begin() as db:
+            row = db.execute(sa.select(orders).where(
+                orders.c.id == order_id, self.scope(),
+            ).with_for_update()).mappings().one_or_none()
+            if row is None:
+                raise OrderConflict("Unknown Lava order")
+            if row["provider_id"] or row["status"] in {"paid", "canceled"}:
+                return row
+            customer = db.execute(sa.select(users.c.blocked, users.c.access_epoch).where(
+                users.c.id == row["user_id"],
+            ).with_for_update()).one()
+            if customer.blocked or customer.access_epoch != row["access_epoch"]:
+                raise OrderConflict("Customer unavailable")
+            claimed = db.scalar(insert(attempts).values(
+                order_id=order_id, offer_id=self.offer,
+            ).on_conflict_do_nothing().returning(attempts.c.order_id))
+            if claimed is None:
+                return row
+            # Suppress recovery while the original HTTP request may still be in flight.
+            db.execute(orders.update().where(orders.c.id == order_id).values(
+                status="review", next_check=sa.func.now() + timedelta(seconds=45),
+            ))
+        try:
+            invoice = self.client.create_invoice(
+                order_id=order_id, offer_id=self.offer, email=email,
+                amount_kopecks=row["amount_kopecks"], return_url=row["return_url"],
+            )
+        except (AmbiguousInvoice, ValueError):
+            return self.order(order_id)
+        now = datetime.now(timezone.utc)
+        with self.engine.begin() as db:
+            # No paid transition here, even if POST claims it was completed.
+            current = db.execute(sa.select(orders).where(
+                orders.c.id == order_id, self.scope(),
+            ).with_for_update()).mappings().one()
+            if current["provider_id"] not in (None, invoice.id):
+                raise OrderConflict("Lava invoice identity conflict")
+            db.execute(attempts.update().where(attempts.c.order_id == order_id).values(
+                invoice_created_at=now,
+            ))
+            if current["status"] not in ("paid", "canceled"):
+                db.execute(orders.update().where(orders.c.id == order_id).values(
+                    provider_id=invoice.id, checkout_url=invoice.checkout_url,
+                    status="pending", next_check=now + POLL_INTERVAL,
+                ))
+        return self.order(order_id)
+
+    def get(self, payment_id: UUID) -> Payment:
+        """Authenticated provider lookup for the shared ACK-gated worker."""
+        with self.engine.connect() as db:
+            row = db.execute(sa.select(orders).where(
+                self.scope(), orders.c.provider_id == payment_id,
+            )).mappings().one_or_none()
+        if row is None:
+            raise OrderConflict("Lava invoice does not belong to this merchant")
+        observed = self.client.get_invoice(payment_id, order_id=row["id"])
+        status = {"NEW": "pending", "IN_PROGRESS": "pending",
+                  "COMPLETED": "succeeded", "FAILED": "canceled"}[observed.status]
+        amount = observed.amount_kopecks
+        if status == "succeeded" and amount != row["amount_kopecks"]:
+            raise OrderConflict("Lava receipt amount mismatch")
+        # No documented refund total in GET /invoices. Zero is only the known
+        # refund amount; refund/dispute review remains an operator responsibility.
+        return Payment(payment_id, row["id"], row["amount_kopecks"], status,
+                       status == "succeeded", False, row["refunded_kopecks"], None)
+
+    def reconcile(self, order_id: UUID, *, manual: bool = False):
+        """Manual checks may recover late payments; automatic checks expire."""
+        row = self.order(order_id)
+        if row is None or row["status"] in {"paid", "canceled"}:
+            return row
+        now = datetime.now(timezone.utc)
+        with self.engine.connect() as db:
+            attempt = db.execute(sa.select(attempts).where(
+                attempts.c.order_id == order_id,
+            )).mappings().one_or_none()
+        if attempt is None:
+            return row
+        deadline = (attempt["invoice_created_at"] or attempt["started_at"]) + POLL_WINDOW
+        if not manual and now > deadline:
+            return self._finish_window(order_id)
+        if row["provider_id"] is None:
+            # A bounded history scan can recover a lost POST result, never create anew.
+            found = self.client.find_invoice(
+                order_id, since=attempt["started_at"] - timedelta(minutes=1), until=now,
+            )
+            if found is None:
+                return row
+            with self.engine.begin() as db:
+                current = db.execute(sa.select(orders).where(
+                    orders.c.id == order_id, self.scope(),
+                ).with_for_update()).mappings().one()
+                if current["provider_id"] not in (None, found):
+                    raise OrderConflict("Lava invoice identity conflict")
+                if current["status"] in {"paid", "canceled"}:
+                    return current
+                db.execute(orders.update().where(orders.c.id == order_id).values(
+                    provider_id=found,
+                ))
+            row = self.order(order_id)
+        payment = self.get(row["provider_id"])
+        self.apply(payment)
+        # Shared Billing.apply has YooKassa-specific backoff. Override it for Lava.
+        with self.engine.begin() as db:
+            db.execute(orders.update().where(
+                orders.c.id == order_id, self.scope(), orders.c.status == "pending",
+            ).values(next_check=min(now + POLL_INTERVAL, deadline)))
+        if datetime.now(timezone.utc) >= deadline:
+            return self._finish_window(order_id)
+        return self.order(order_id)
+
+    def _finish_window(self, order_id: UUID):
+        with self.engine.begin() as db:
+            db.execute(orders.update().where(
+                orders.c.id == order_id, self.scope(),
+                orders.c.status.in_(("creating", "pending")),
+            ).values(status="review"))
+        return self.order(order_id)
+
+    def manual_check(self, order_id: UUID, user_id: int):
+        """Private customer-triggered API check, including after the five-minute window."""
+        now = datetime.now(timezone.utc)
+        with self.engine.begin() as db:
+            row = db.execute(sa.select(orders).where(
+                orders.c.id == order_id, self.scope(), orders.c.user_id == user_id,
+            ).with_for_update()).mappings().one_or_none()
+            if row is None:
+                raise OrderConflict("Unknown Lava order")
+            if row["status"] in ("paid", "canceled"):
+                return row
+            attempt = db.execute(sa.select(attempts).where(
+                attempts.c.order_id == order_id,
+            )).mappings().one_or_none()
+            if attempt is None or row["next_check"] > now:
+                return row
+            db.execute(orders.update().where(orders.c.id == order_id).values(
+                next_check=now + POLL_INTERVAL,
+            ))
+        return self.reconcile(order_id, manual=True)
+
+    def run_due(self, limit: int = 20) -> int:
+        now = datetime.now(timezone.utc)
+        deadline = sa.func.coalesce(attempts.c.invoice_created_at, attempts.c.started_at)
+        with self.engine.begin() as db:
+            expired = sa.select(attempts.c.order_id).where(deadline < now - POLL_WINDOW)
+            db.execute(orders.update().where(
+                self.scope(), orders.c.status.in_(("creating", "pending")),
+                orders.c.id.in_(expired),
+            ).values(status="review"))
+            ids = db.execute(sa.select(orders.c.id).join(attempts).where(
+                self.scope(), orders.c.status.in_(("pending", "review")),
+                deadline >= now - POLL_WINDOW, orders.c.next_check <= now,
+            ).order_by(orders.c.next_check, orders.c.id).limit(limit)
+                .with_for_update(of=orders, skip_locked=True)).scalars().all()
+            if ids:
+                db.execute(orders.update().where(orders.c.id.in_(ids)).values(
+                    next_check=now + POLL_INTERVAL,
+                ))
+        for order_id in ids:
+            try:
+                self.reconcile(order_id)
+            except Exception:
+                log.warning("Lava API reconciliation failed for order %s", order_id)
+        return len(ids)
