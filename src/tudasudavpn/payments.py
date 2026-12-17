@@ -36,6 +36,8 @@ orders = sa.Table(
     sa.Column("currency", sa.String(3), nullable=False, server_default="RUB"),
     sa.Column("status", sa.String(16), nullable=False, server_default="creating"),
     sa.Column("provider_id", sa.Uuid(), unique=True),
+    sa.Column("provider_name", sa.String(16), nullable=False, server_default="yookassa"),
+    sa.CheckConstraint("provider_name IN ('yookassa', 'lava_top')", name="ck_order_provider"),
     sa.Column("provider_test", sa.Boolean(), nullable=False, server_default=sa.true()),
     sa.Column("provider_shop_id", sa.String(64)),
     sa.CheckConstraint("provider_test OR provider_shop_id IS NOT NULL",
@@ -240,10 +242,12 @@ class Billing:
         shop = orders.c.provider_shop_id == self.shop_id
         if self.test_mode:
             shop = sa.or_(shop, orders.c.provider_shop_id.is_(None))
-        return sa.and_(orders.c.provider_test == self.test_mode, shop)
+        return sa.and_(orders.c.provider_name == "yookassa",
+                       orders.c.provider_test == self.test_mode, shop)
 
     def matches(self, row) -> bool:
-        return (row["provider_test"] is self.test_mode
+        return (row["provider_name"] == "yookassa"
+                and row["provider_test"] is self.test_mode
                 and (row["provider_shop_id"] == self.shop_id
                      or (self.test_mode and row["provider_shop_id"] is None)))
 
