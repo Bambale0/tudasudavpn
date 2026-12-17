@@ -3,6 +3,7 @@
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -64,13 +65,19 @@ class LavaTop:
             timeout=30, follow_redirects=False, trust_env=False, transport=transport,
         )
 
+    @staticmethod
+    def validate_email(email: str) -> None:
+        if (not isinstance(email, str) or not 3 <= len(email) <= 254
+                or not re.fullmatch(r"[^\s@]+@[^\s@]+", email)
+                or any(ord(char) < 33 or ord(char) == 127 for char in email)):
+            raise ValueError("Invalid buyer email")
+
     def create_invoice(
         self, *, order_id: UUID, offer_id: UUID, email: str,
         amount_kopecks: int, return_url: str,
     ) -> CreatedInvoice:
-        if (type(amount_kopecks) is not int or not 0 < amount_kopecks < 2**63
-                or not isinstance(email, str) or not 3 <= len(email) <= 254
-                or not re.fullmatch(r"[^\s@]+@[^\s@]+", email)):
+        self.validate_email(email)
+        if type(amount_kopecks) is not int or not 0 < amount_kopecks < 2**63:
             raise ValueError("Invalid checkout terms")
         if len(return_url) > 512:
             raise ValueError("Invalid return URL")
@@ -122,3 +129,46 @@ class LavaTop:
             return InvoiceObservation(invoice_id, status, amount)
         except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
             raise PaymentError("Lava invoice verification unavailable") from None
+
+
+    def find_invoice(self, order_id: UUID, *, since: datetime, until: datetime) -> UUID | None:
+        """Recover a lost POST result, never use a partial or ambiguous history scan."""
+        found: set[UUID] = set()
+        seen: set[UUID] = set()
+        expected_total = None
+        try:
+            for page in range(1, 11):
+                response = self.http.get("/api/v2/invoices", params=[
+                    ("beginDate", since.isoformat()), ("endDate", until.isoformat()),
+                    ("currencies", "RUB"), ("invoiceTypes", "INVOICE"),
+                    *[("invoiceStatuses", status) for status in (
+                        "NEW", "IN_PROGRESS", "COMPLETED", "FAILED",
+                    )],
+                    ("page", str(page)), ("size", "50"),
+                ])
+                response.raise_for_status()
+                raw = response.json()
+                items, total = raw["items"], raw["total"]
+                if (raw["page"] != page or type(total) is not int or total < 0
+                        or not isinstance(items, list)):
+                    raise ValueError("Invalid invoice page")
+                if expected_total is not None and total != expected_total:
+                    raise ValueError("Invoice history changed during scan")
+                expected_total = total
+                for item in items:
+                    invoice_id = UUID(item["id"])
+                    if invoice_id in seen:
+                        raise ValueError("Repeated invoice")
+                    seen.add(invoice_id)
+                    if ((item.get("clientUtm") or {}).get("utm_content") == str(order_id)
+                            and item.get("type") == "INVOICE"):
+                        found.add(invoice_id)
+                if len(seen) == total:
+                    if len(found) > 1:
+                        raise ValueError("Ambiguous invoice identity")
+                    return next(iter(found), None)
+                if not items or len(seen) > total:
+                    raise ValueError("Incomplete invoice history")
+            raise ValueError("Invoice history scan limit")
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+            raise PaymentError("Lava invoice history requires reconciliation") from None
