@@ -640,7 +640,8 @@ def run_from_env(*, check_only: bool) -> None:
     interval = int(os.environ.get("FULFILLMENT_POLL_SECONDS", "15"))
     if not 1 <= interval <= 3600:
         raise ValueError("Invalid fulfillment polling interval")
-    billing = None if os.environ.get(f"{prefix}_MANUAL_ONLY") == "1" else billing_registry_from_env()
+    billing = (None if os.environ.get(f"{prefix}_MANUAL_ONLY") == "1"
+               else billing_registry_from_env())
     engine = billing.engine if billing else sa.create_engine(
         os.environ["DATABASE_URL"], hide_parameters=True, pool_pre_ping=True,
     )
