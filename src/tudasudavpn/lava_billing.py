@@ -147,7 +147,7 @@ class LavaBilling(Billing):
         with self.engine.begin() as db:
             db.execute(orders.update().where(
                 orders.c.id == order_id, self.scope(), orders.c.status == "pending",
-            ).values(next_check=min(now + POLL_INTERVAL, deadline)))
+            ).values(next_check=now + POLL_INTERVAL))
         if datetime.now(timezone.utc) >= deadline:
             return self._finish_window(order_id)
         return self.order(order_id)
