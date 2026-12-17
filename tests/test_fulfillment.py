@@ -6,6 +6,7 @@ from time import perf_counter
 from unittest.mock import Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from cryptography.fernet import Fernet
@@ -17,7 +18,10 @@ from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.customer_admin import CustomerAdmin
 from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, cycle_heartbeat, metadata
+from tudasudavpn.lava_billing import LavaBilling
+from tudasudavpn.lava_top import LavaTop
 from tudasudavpn.manual_grants import ManualGrants, grants
+from tudasudavpn.payment_registry import BillingRegistry
 from tudasudavpn.payments import Billing, Payment, YooKassa, orders, outbox
 from tudasudavpn.referrals import awards, referrals
 from tudasudavpn.reissues import ReissueConflict, Reissues
@@ -673,3 +677,50 @@ def test_concurrent_release_capacity(stage):
         f"prepare {prepare_seconds:.3f}s, {len(complete)} finalize/replay calls "
         f"{ack_seconds:.3f}s; no over-allocation"
     )
+
+
+def test_lava_and_yookassa_share_live_ack_pipeline(stage):
+    reg = stage.control.register(test_fulfillment=False)
+    stage.control.fetch(reg.node_id, reg.token)
+    order_id, invoice_id = uuid4(), uuid4()
+    client = LavaTop("synthetic", transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={
+            "id": str(invoice_id), "type": "INVOICE", "status": "COMPLETED",
+            "clientUtm": {"utm_content": str(order_id)},
+            "receipt": {"amount": 1000, "currency": "RUB"},
+            "paymentUrl": "https://checkout.example.invalid",
+        } if request.method == "GET" else {
+            "id": str(invoice_id), "status": "new",
+            "paymentUrl": "https://checkout.example.invalid",
+        }),
+    ))
+    lava = LavaBilling(stage.engine, client, "merchant", uuid4())
+    yoo_client = YooKassa("live-shop", "live_synthetic", test_mode=False)
+    yoo = Billing(stage.engine, yoo_client)
+    registry = BillingRegistry((yoo, lava))
+    try:
+        lava.create_order(order_id, 456, stage.plan_id, 1, "https://shop.example.invalid")
+        lava.start_invoice(order_id, "buyer@example.invalid")
+        with stage.engine.begin() as db:
+            db.execute(orders.update().where(orders.c.id == order_id).values(
+                next_check=sa.func.now(),
+            ))
+        assert lava.run_due() == 1
+        assert registry.order(order_id)["status"] == "paid"
+        assert yoo.order(order_id) is None
+        worker = Fulfillment(
+            registry, stage.control, stage.cipher,
+            TestNode(reg.node_id, "vless://{uuid}@vpn.example.invalid:443"),
+            test_mode=False,
+        )
+        assert worker.process(order_id) == "waiting_ack"
+        assert stage.subscription(456) is None
+        snapshot = stage.control.fetch(reg.node_id, reg.token)
+        stage.control.acknowledge(reg.node_id, reg.token, snapshot.revision)
+        assert worker.process(order_id) == "complete"
+        assert stage.subscription(456)["expires_at"] == stage.job(order_id)["target_expires_at"]
+        assert worker.process(order_id) == "complete"
+        assert len(snapshot.credentials) == 1
+    finally:
+        client.http.close()
+        yoo_client.http.close()
