@@ -8,7 +8,7 @@ import sqlalchemy as sa
 
 from tudasudavpn.lava_billing import LavaBilling
 from tudasudavpn.lava_top import LavaTop
-from tudasudavpn.payments import Billing, OrderConflict, orders, payment_test_mode, YooKassa
+from tudasudavpn.payments import Billing, OrderConflict, YooKassa, orders, payment_test_mode
 
 log = logging.getLogger(__name__)
 
