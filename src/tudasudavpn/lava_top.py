@@ -33,11 +33,12 @@ def receipt_amount(raw) -> int:
     if not isinstance(raw, dict) or raw.get("currency") != "RUB":
         raise ValueError("Invalid receipt currency")
     amount = raw["amount"]
-    if isinstance(amount, str):
-        if not re.fullmatch(r"[0-9]{1,16}(?:\.[0-9]{1,2})?", amount):
-            raise ValueError("Invalid receipt amount")
-        amount = Decimal(amount)
-    if not isinstance(amount, Decimal) or not amount.is_finite() or amount <= 0:
+    if not isinstance(amount, (str, Decimal)) or not re.fullmatch(
+        r"[0-9]{1,17}(?:\.[0-9]{1,2})?", str(amount),
+    ):
+        raise ValueError("Invalid receipt amount")
+    amount = Decimal(amount)
+    if not amount.is_finite() or amount <= 0:
         raise ValueError("Invalid receipt amount")
     if amount > Decimal(2**63 - 1) / 100:
         raise ValueError("Invalid receipt amount")
