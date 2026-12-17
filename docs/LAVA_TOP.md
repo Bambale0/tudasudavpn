@@ -1,46 +1,70 @@
-# Lava.top integration (provider foundation; not enabled)
+# Lava.top — polling-only payment provider
 
-Official contract: https://developers.lava.top/ru and https://gate.lava.top/docs.
+Official API: https://developers.lava.top/ru and https://gate.lava.top/docs.
 
-This change reserves explicit provider ownership in payment_orders. Existing
-orders retain YooKassa ownership. The YooKassa worker and authenticated
-notifications reject Lava orders even when test mode and shop scope match.
+Lava is disabled by default; YooKassa keeps its existing lifecycle. Orders are
+owned by an explicit provider, merchant scope and TEST/LIVE mode. Both enabled
+providers use one PostgreSQL payment ledger, outbox, referral and node ACK
+pipeline. Lava one-time invoices are LIVE only.
 
-The isolated LavaTop transport supports a one-time RUB invoice through
-POST /api/v3/invoice with the configured dynamic-price offer and exact amount
-from the immutable local quote. It looks up the invoice through
-GET /api/v2/invoices/{id}. It validates the provider invoice ID, one-time
-contract type, order correlation in clientUtm and RUB receipt precision.
-Creation is not payment confirmation. No caller enables this transport yet.
+## Configuration
 
-## Remaining before activation
+Set these values in the protected payment environment shared by the bot,
+payment worker and fulfillment service:
 
-- Confirm merchant approval for VPN services; publish a suitable dynamic-price
-  offer and obtain its offerId. Configure API and webhook secrets in protected
-  service credentials, never in the repository or logs.
-- Bind authenticated buyer email and selected offer to the immutable order
-  snapshot. Do not invent a buyer email. Confirm actual response schemas,
-  currency, UTM round-trip and checkout URL with the merchant account.
-- Route checkout, polling, refunds and fulfillment through an explicit provider
-  registry. Reuse the existing order/outbox and node ACK lifecycle; do not
-  issue an independent manual grant for a paid order. Keep YooKassa available.
-- Atomically claim creation attempts before HTTP; no automatic repeat POST
-  after an ambiguous response. Reconcile via authenticated invoice history
-  and exact local correlation before allowing a replacement invoice.
-- Compare observed amount against the immutable quote before marking paid.
-  Persist provider invoice ownership and reject cross-provider callbacks.
-- Authenticate incoming webhook using a distinct X-Api-Key secret, persist
-  events idempotently and return promptly; re-fetch authoritative payment
-  status via the authenticated API. Never trust a browser return.
-- Handle refund.success and chargeback.initiated using their distinct event
-  envelope and event_id. The documented examples do not identify the original
-  invoice uniquely; unresolved associations must enter operator review, not
-  trigger guessed revocation or fabricated refund totals.
-- Verify checkout, canceled/paid/refunded/disputed payments, duplicate and
-  delayed callbacks, restart/reconciliation, live node ACK and device access.
-  Provide an independent HTTPS storefront for external payment providers;
-  comply with Telegram rules for in-app digital services.
+```dotenv
+LAVA_LIVE_ENABLED=0
+BOT_LAVA_LIVE=0
+LAVA_MERCHANT_ID=
+LAVA_OFFER_ID=
+LAVA_API_KEY=
+```
 
-Do not deploy the migration or display Lava purchase buttons until the full
-integration and migration/restore tests pass. No merchant requests are made
-by the tests; fixtures are synthetic and not proof of actual account behavior.
+Choose a stable merchant identifier (it is a local account namespace, not an
+API key). Do not change it during credential rotation. Keep the approved
+dynamic-price one-time offer UUID in LAVA_OFFER_ID. Create the API key in
+Lava's author cabinet. Never commit the credentials. Verify the merchant
+accepts VPN sales and the integration complies with Telegram's digital
+services rules; an external independent storefront is the compliant route.
+
+## Reconciliation: no webhook
+
+The customer selects a published tariff and supplies their email, which is
+sent directly to Lava to create the invoice. The local quote is immutable;
+the API receives the exact amount in RUB from the database, not the client.
+The email is not stored in the local payment table.
+
+- A durable unique order claim is committed before the single POST
+  /api/v3/invoice. The POST response never marks the order paid.
+- Poll GET /api/v2/invoices/{id} starting 15 seconds after the invoice
+  creation response, then at 15-second intervals, for at most 5 minutes.
+  A short internal database scheduler tick avoids adding a second polling
+  interval. Provider timeouts, worker load and outages can delay a check;
+  new automatic invoice checks do not start after the five-minute deadline.
+- Verify invoice identity, one-time contract type, order correlation in
+  clientUtm, COMPLETED status, RUB currency and exact receipt amount.
+  A return URL or successful create response never grants access.
+- If creation is ambiguous, recover the original invoice through the
+  authenticated invoice history API. Require a unique exact order
+  correlation; never replay POST after a timeout or crash.
+- After 5 minutes, an unresolved order moves to review. The customer may
+  use the owner-bound, rate-limited "Проверить оплату" button to reconcile
+  delayed payment through the API. No new invoice is created. Do not
+  cancel or grant access merely because a local timer expired.
+- Payment confirmation writes the existing transactional outbox; fulfillment
+  independently verifies payment before key preparation and ACK finalization.
+  All post-payment checks are independent of the pending invoice polling window.
+
+No incoming webhook, webhook secret or new public webhook endpoint is required.
+
+## Operational gates
+
+The documented invoice GET response does not provide authoritative cumulative
+refund/chargeback totals. In API-only mode, refunds and disputes require
+merchant/operator reconciliation; do not infer them from an invoice status or
+fabricate amounts. Confirm the operational refund procedure before enabling
+sales. A real merchant checkout, exact returned schema, paid invoice, late
+payment, canceled invoice, VPN node ACK and device access smoke remain required.
+
+Leave LAVA_LIVE_ENABLED and BOT_LAVA_LIVE off until production acceptance.
+The regression tests use synthetic API responses, not real provider payments.
