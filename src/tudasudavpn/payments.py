@@ -491,9 +491,31 @@ def main() -> None:
     if not 1 <= interval <= 3600:
         raise ValueError("Invalid payment polling interval")
     try:
-        while True:
-            billing.run_due()
-            time.sleep(interval)
+        # The due timestamps, not the process tick, determine provider API cadence.
+        # Keep Lava independent of potentially slow YooKassa requests.
+        from concurrent.futures import ThreadPoolExecutor
+
+        def poll(provider):
+            try:
+                return provider.run_due()
+            except Exception:
+                log.error("Payment polling failed for %s", provider.provider_name)
+                return 0
+
+        with ThreadPoolExecutor(max_workers=len(billing.providers)) as pool:
+            jobs = {}
+            due = {provider: 0.0 for provider in billing.providers}
+            while True:
+                now = time.monotonic()
+                for provider in billing.providers:
+                    job = jobs.get(provider)
+                    if job is not None and not job.done():
+                        continue
+                    if now < due[provider]:
+                        continue
+                    jobs[provider] = pool.submit(poll, provider)
+                    due[provider] = now + (1 if provider.provider_name == "lava_top" else interval)
+                time.sleep(0.5)
     finally:
         billing.close()
 
