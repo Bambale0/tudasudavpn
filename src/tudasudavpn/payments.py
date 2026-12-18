@@ -266,7 +266,8 @@ class Billing:
 
     def create_order(
         self, order_id: UUID, user_id: int, plan_id: int, revision: int, return_url: str,
-        *, promo_code: str | None = None,
+        *, promo_code: str | None = None, admin_access: bool = False,
+        admin_only_required: bool = False,
     ):
         """Call only with a server-authenticated customer ID."""
         return_url = https_url(return_url)
@@ -286,7 +287,9 @@ class Billing:
                 existing = db.execute(order_query).mappings().one_or_none()
             if existing is None:
                 if (plan is None or not plan["published"] or not plan["price_kopecks"]
-                        or plan["revision"] != revision):
+                        or plan["revision"] != revision
+                        or (plan["admin_only"] and not admin_access)
+                        or (admin_only_required and not plan["admin_only"])):
                     raise OrderConflict("Tariff unavailable or changed")
                 customer = db.execute(sa.select(users.c.blocked, users.c.access_epoch).where(
                     users.c.id == user_id,
@@ -308,6 +311,11 @@ class Billing:
                 existing = db.execute(sa.select(orders).where(
                     orders.c.id == order_id,
                 )).mappings().one()
+            restricted = db.scalar(sa.select(plans.c.admin_only).where(
+                plans.c.id == existing["plan_id"],
+            ))
+            if (restricted and not admin_access) or (admin_only_required and not restricted):
+                raise OrderConflict("Tariff unavailable")
             if not self.matches(existing):
                 raise OrderConflict("Order belongs to another payment mode or shop")
             if (existing["user_id"], existing["plan_id"], existing["plan_revision"],

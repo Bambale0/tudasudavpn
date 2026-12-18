@@ -102,7 +102,7 @@ class Referrals:
                     actor, revision, enabled, plan_id, days, hold, db=connection,
                 )
         if enabled and not await db.scalar(sa.select(sa.exists(
-            sa.select(1).where(plans.c.id == plan_id, plans.c.published),
+            sa.select(1).where(plans.c.id == plan_id, plans.c.published, ~plans.c.admin_only),
         ))):
             raise ReferralConflict
         if revision == 0:
@@ -238,7 +238,7 @@ class Referrals:
             ):
                 raise ReferralConflict
             plan = (await db.execute(sa.select(plans).where(
-                plans.c.id == ref["plan_id"], plans.c.published,
+                plans.c.id == ref["plan_id"], plans.c.published, ~plans.c.admin_only,
             ))).mappings().one_or_none()
             if plan is None:
                 raise ReferralConflict

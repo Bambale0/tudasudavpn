@@ -74,6 +74,7 @@ plans = sa.Table(
     sa.Column("price_kopecks", sa.BigInteger()),
     sa.CheckConstraint("price_kopecks > 0", name="ck_vpn_plan_rub_price"),
     sa.Column("published", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.Column("admin_only", sa.Boolean(), nullable=False, server_default=sa.false()),
     sa.Column("revision", sa.BigInteger(), nullable=False, server_default="1"),
     sa.Column("creation_request", sa.String(64)),
     sa.UniqueConstraint("creation_request", name="uq_vpn_plans_creation_request"),
@@ -117,6 +118,7 @@ class Plan:
     id: int
     revision: int
     price_kopecks: int | None
+    admin_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -142,6 +144,7 @@ def plan_columns():
     return (
         plans.c.name, plans.c.duration_days, plans.c.price_stars,
         plans.c.published, plans.c.id, plans.c.revision, plans.c.price_kopecks,
+        plans.c.admin_only,
     )
 
 
@@ -182,7 +185,7 @@ class BotStore:
     ) -> list[Plan]:
         query = sa.select(*plan_columns()).order_by(plans.c.id).offset(offset).limit(limit)
         if not include_hidden:
-            query = query.where(plans.c.published)
+            query = query.where(plans.c.published, ~plans.c.admin_only)
         if rub_only:
             query = query.where(plans.c.price_kopecks > 0)
         async with self.engine.connect() as connection:
@@ -298,7 +301,8 @@ class BotStore:
     async def overview(self) -> Overview:
         query = sa.select(
             sa.select(sa.func.count()).select_from(users).scalar_subquery(),
-            sa.select(sa.func.count()).where(plans.c.published).scalar_subquery(),
+            sa.select(sa.func.count()).where(plans.c.published, ~plans.c.admin_only)
+            .scalar_subquery(),
             sa.select(sa.func.count()).where(active_subscription()).scalar_subquery(),
         )
         async with self.engine.connect() as connection:

@@ -7,7 +7,7 @@ from uuid import UUID
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 
-from tudasudavpn.bot_store import metadata, users
+from tudasudavpn.bot_store import metadata, plans, users
 from tudasudavpn.lava_top import AmbiguousInvoice, LavaTop
 from tudasudavpn.payments import Billing, OrderConflict, Payment, orders
 
@@ -38,7 +38,10 @@ class LavaBilling(Billing):
         self.shop_id = merchant
         self.offer = offer
 
-    def start_invoice(self, order_id: UUID, email: str):
+    def start_invoice(
+        self, order_id: UUID, email: str, *, admin_access: bool = False,
+        admin_only_required: bool = False,
+    ):
         """One irreversible POST claim per order; never replay a lost response."""
         self.client.validate_email(email)
         with self.engine.begin() as db:
@@ -47,6 +50,11 @@ class LavaBilling(Billing):
             ).with_for_update()).mappings().one_or_none()
             if row is None:
                 raise OrderConflict("Unknown Lava order")
+            restricted = db.scalar(sa.select(plans.c.admin_only).where(
+                plans.c.id == row["plan_id"],
+            ))
+            if (restricted and not admin_access) or (admin_only_required and not restricted):
+                raise OrderConflict("Tariff unavailable")
             if row["provider_id"] or row["status"] in {"paid", "canceled"}:
                 return row
             customer = db.execute(sa.select(users.c.blocked, users.c.access_epoch).where(

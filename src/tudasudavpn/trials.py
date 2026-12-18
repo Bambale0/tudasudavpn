@@ -86,7 +86,7 @@ class Trials:
         if rule is None or rule["revision"] != revision:
             raise TrialConflict
         if enabled and not await db.scalar(sa.select(sa.exists(
-            sa.select(1).where(plans.c.id == plan_id, plans.c.published),
+            sa.select(1).where(plans.c.id == plan_id, plans.c.published, ~plans.c.admin_only),
         ))):
             raise TrialConflict
         await db.execute(trial_rule.update().where(trial_rule.c.id == 1).values(
@@ -111,7 +111,8 @@ class Trials:
                 )
             rule = (await db.execute(sa.select(trial_rule, plans.c.name).join(
                 plans, plans.c.id == trial_rule.c.plan_id,
-            ).where(trial_rule.c.enabled, plans.c.published))).mappings().one_or_none()
+            ).where(trial_rule.c.enabled, plans.c.published, ~plans.c.admin_only)
+            )).mappings().one_or_none()
             if rule is None or await db.scalar(sa.select(has_access_history(user_id))):
                 raise TrialConflict
             await db.execute(trials.insert().values(
