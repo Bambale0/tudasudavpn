@@ -46,7 +46,10 @@ services rules; an external independent storefront is the compliant route.
 The customer selects a published tariff and supplies their email, which is
 sent directly to Lava to create the invoice. The local quote is immutable;
 the API receives the exact amount in RUB from the database, not the client.
-The email is not stored in the local payment table.
+The email is not stored in the local payment table. In Telegram, a plain email
+message may resume a single unambiguous owned bot order from the last 30 minutes.
+If several recent orders exist, reply to the specific bot request instead.
+A repeat email never creates another order or bypasses the durable invoice claim.
 
 - A durable unique order claim is committed before the single POST
   /api/v3/invoice. The POST response never marks the order paid.

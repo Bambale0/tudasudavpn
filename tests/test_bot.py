@@ -73,7 +73,7 @@ class Telegram:
 
     async def send(
         self, value, *, user=USER, chat_type="private", chat_id=None, message_id=1, photo=None,
-        reply_to=None, reply_sender=None, reply_text="Test prompt",
+        reply_to=None, reply_sender=None, reply_text="Test prompt", plain_text=False,
     ):
         self.api.reset_mock()
         actor = {"id": user, "is_bot": False, "first_name": "Test"}
@@ -100,7 +100,7 @@ class Telegram:
             }, "text": reply_text}
             payload = {"message": {**message, "from": actor, "text": value,
                                    "reply_to_message": reply}}
-        elif value.startswith("/"):
+        elif value.startswith("/") or plain_text:
             payload = {"message": {**message, "from": actor, "text": value}}
         else:
             payload = {"callback_query": {
@@ -1680,6 +1680,58 @@ def test_lava_checkout_private_email_and_owned_manual_check():
             responses = await client.send(f"vpn:lava_check:{order_id.hex}")
             assert "подтвердила оплату" in responses[-1].text
             assert lava.manual_check.call_args.args == (order_id, USER)
+
+    asyncio.run(scenario())
+
+
+def test_lava_accepts_plain_email_only_for_an_unambiguous_owned_bot_order():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        lava = Mock(spec=LavaBilling)
+        lava.client = Mock()
+        order_id, other_id = uuid4(), uuid4()
+        draft = {"id": order_id, "status": "creating", "attempted": False}
+        order = {
+            "id": order_id, "user_id": ADMIN, "status": "pending", "plan_name": "Контрольная",
+            "amount_kopecks": 10000, "checkout_url": "https://checkout.example.invalid/",
+        }
+        lava.order.return_value = order
+        lava.start_invoice.return_value = order
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(bot, store, payment_test=False, lava_billing=lava,
+                              lava_admin_only=True)
+            lava.recent_bot_email_orders.return_value = [draft]
+            assert not await client.send("buyer@example.invalid", plain_text=True)
+            assert not await client.send("buyer@example.invalid", plain_text=True, user=ADMIN,
+                                         chat_type="group", chat_id=-1)
+            lava.recent_bot_email_orders.assert_not_called()
+            assert not await client.send("not an email", plain_text=True, user=ADMIN)
+            lava.recent_bot_email_orders.assert_not_called()
+            lava.recent_bot_email_orders.return_value = []
+            get_me, = await client.send("buyer@example.invalid", plain_text=True, user=ADMIN)
+            assert isinstance(get_me, GetMe)
+            lava.start_invoice.assert_not_called()
+            lava.recent_bot_email_orders.return_value = [
+                draft, {"id": other_id, "status": "creating", "attempted": False},
+            ]
+            _, response = await client.send("buyer@example.invalid", plain_text=True, user=ADMIN)
+            assert "несколько заказов" in response.text
+            lava.start_invoice.assert_not_called()
+            lava.recent_bot_email_orders.return_value = [draft]
+            _, response = await client.send("buyer@example.invalid", plain_text=True, user=ADMIN)
+            assert "15 секунд" in response.text
+            assert response.reply_markup.inline_keyboard[0][0].url == order["checkout_url"]
+            lava.recent_bot_email_orders.assert_called_with(
+                ADMIN, "https://t.me/synthetic_bot", admin_access=True, admin_only_required=True,
+            )
+            lava.start_invoice.assert_called_once_with(
+                order_id, "buyer@example.invalid", admin_access=True, admin_only_required=True,
+            )
+            lava.recent_bot_email_orders.return_value = [
+                {"id": order_id, "status": "pending", "attempted": True},
+            ]
+            await client.send("buyer@example.invalid", plain_text=True, user=ADMIN)
+            assert lava.start_invoice.call_count == 1
 
     asyncio.run(scenario())
 

@@ -1162,24 +1162,23 @@ def build_router(
         await message.answer(
             f"Оплата Lava.top · {order_id.hex}\n"
             f"{order['plan_name']} · {rub_text(order['amount_kopecks'])} ₽\n\n"
-            "Ответьте на это сообщение своим email для оформления оплаты в Lava.top.",
+            "Отправьте свой email для оформления оплаты в Lava.top. "
+            "Если открыли несколько заказов, ответьте на нужное сообщение.",
             reply_markup=ForceReply(input_field_placeholder="Ваш email"),
         )
 
-    @router.message(F.text, F.reply_to_message,
-                    F.reply_to_message.text.startswith("Оплата Lava.top · "))
-    async def lava_email(message: Message) -> None:
-        actor, reply = message.from_user, message.reply_to_message
-        if (lava_billing is None or actor is None or not is_private(message, actor.id)
-                or reply is None or reply.from_user is None
-                or reply.from_user.id != message.bot.id
-                or (lava_admin_only and not can_admin(
+    def lava_email_allowed(message: Message) -> bool:
+        actor = message.from_user
+        return (lava_billing is not None and actor is not None and is_private(message, actor.id)
+                and (not lava_admin_only or can_admin(
                     actor.id, message.chat.type, settings.admin_ids,
-                ))):
+                )))
+
+    async def submit_lava_email(message: Message, order_id: UUID) -> None:
+        if not lava_email_allowed(message):
             return
+        actor = message.from_user
         try:
-            header = reply.text.splitlines()[0]
-            order_id = UUID(hex=header.removeprefix("Оплата Lava.top · "))
             order = await asyncio.to_thread(lava_billing.order, order_id)
             if order is None or order["user_id"] != actor.id:
                 return
@@ -1197,6 +1196,44 @@ def build_router(
             await message.answer("Не удалось создать счёт. Проверьте заказ позже.")
             return
         await show_lava_order(message, order)
+
+    @router.message(F.text, F.reply_to_message,
+                    F.reply_to_message.text.startswith("Оплата Lava.top · "))
+    async def lava_email(message: Message) -> None:
+        reply = message.reply_to_message
+        if (not lava_email_allowed(message) or reply is None or reply.from_user is None
+                or reply.from_user.id != message.bot.id):
+            return
+        try:
+            header = reply.text.splitlines()[0]
+            order_id = UUID(hex=header.removeprefix("Оплата Lava.top · "))
+        except ValueError:
+            return
+        await submit_lava_email(message, order_id)
+
+    @router.message(F.text, ~F.reply_to_message, F.text.regexp(r"\A\s*[^\s@]+@[^\s@]+\s*\Z"))
+    async def lava_plain_email(message: Message) -> None:
+        if not lava_email_allowed(message):
+            return
+        actor = message.from_user
+        try:
+            lava_billing.client.validate_email((message.text or "").strip())
+        except ValueError:
+            return
+        bot_user = await message.bot.get_me()
+        if not bot_user.username:
+            return
+        candidates = await asyncio.to_thread(
+            lava_billing.recent_bot_email_orders, actor.id, f"https://t.me/{bot_user.username}",
+            admin_access=can_admin(actor.id, message.chat.type, settings.admin_ids),
+            admin_only_required=lava_admin_only,
+        )
+        if not any(row["status"] == "creating" and not row["attempted"] for row in candidates):
+            return
+        if len(candidates) != 1:
+            await message.answer("Открыто несколько заказов. Ответьте с email на нужный запрос.")
+            return
+        await submit_lava_email(message, candidates[0]["id"])
 
     @router.callback_query(F.data.regexp(r"\Avpn:lava_check:[0-9a-f]{32}\Z"))
     async def lava_check(callback: CallbackQuery) -> None:
