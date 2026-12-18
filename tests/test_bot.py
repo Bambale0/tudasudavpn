@@ -1616,6 +1616,7 @@ def test_lava_checkout_private_email_and_owned_manual_check():
         billing = Mock(spec=Billing)
         billing.test_mode = False
         lava = Mock(spec=LavaBilling)
+        lava.saved_email.return_value = None
         lava.client = Mock()
         orders_by_id = {}
 
@@ -1684,10 +1685,52 @@ def test_lava_checkout_private_email_and_owned_manual_check():
     asyncio.run(scenario())
 
 
+def test_saved_lava_email_reuses_owned_order_and_allows_edit():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        lava = Mock(spec=LavaBilling)
+        lava.client = Mock()
+        lava.saved_email.return_value = "buyer@example.invalid"
+        order_id = uuid4()
+        draft = {"id": order_id, "user_id": ADMIN, "status": "creating",
+                 "plan_name": "Контрольная", "amount_kopecks": 10000}
+        invoice = dict(draft, status="pending", checkout_url="https://checkout.example.invalid")
+        lava.create_order.return_value = draft
+        lava.order.return_value = draft
+        lava.start_invoice.return_value = invoice
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(bot, store, payment_test=False, lava_billing=lava,
+                              lava_admin_only=True)
+            _, _, prompt = await client.send("vpn:lava_pay:6:2", user=ADMIN)
+            assert "buyer@example.invalid" not in prompt.text
+            assert "b***@example.invalid" in prompt.text
+            assert lava.start_invoice.call_count == 0
+            created_id = lava.create_order.call_args.args[0]
+            use = f"vpn:lava_email_use:{created_id.hex}"
+            edit = f"vpn:lava_email_edit:{created_id.hex}"
+            assert use in {
+                b.callback_data for row in prompt.reply_markup.inline_keyboard for b in row
+            }
+            draft["id"] = invoice["id"] = created_id
+            denied, = await client.send(use, user=USER)
+            assert denied.show_alert
+            lava.start_invoice.assert_not_called()
+            _, edit_prompt = await client.send(edit, user=ADMIN)
+            assert isinstance(edit_prompt.reply_markup, ForceReply)
+            _, response = await client.send(use, user=ADMIN)
+            assert "15 секунд" in response.text
+            lava.start_invoice.assert_called_once_with(
+                created_id, "buyer@example.invalid", admin_access=True, admin_only_required=True,
+            )
+
+    asyncio.run(scenario())
+
+
 def test_lava_accepts_plain_email_only_for_an_unambiguous_owned_bot_order():
     async def scenario():
         store = AsyncMock(spec=BotStore)
         lava = Mock(spec=LavaBilling)
+        lava.saved_email.return_value = None
         lava.client = Mock()
         order_id, other_id = uuid4(), uuid4()
         draft = {"id": order_id, "status": "creating", "attempted": False}
@@ -1742,6 +1785,7 @@ def test_admin_payment_tariff_card_requires_admin_and_live_lava():
         plan = Plan("Контрольная оплата", 1, 1, True, 6, 2, 10000, True)
         store.plan.return_value = plan
         lava = Mock(spec=LavaBilling)
+        lava.saved_email.return_value = None
 
         def create(_id, _user, _plan, _revision, _url, *, admin_access, admin_only_required):
             assert admin_only_required

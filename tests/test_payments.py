@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 import pytest
 import sqlalchemy as sa
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from joserfc import jwt
 from joserfc.jwk import RSAKey
@@ -24,7 +25,7 @@ from tudasudavpn.checkout import (
     telegram_login,
 )
 from tudasudavpn.checkout import create_app as checkout_app
-from tudasudavpn.lava_billing import LavaBilling, attempts
+from tudasudavpn.lava_billing import LavaBilling, attempts, buyer_emails
 from tudasudavpn.lava_top import LavaTop
 from tudasudavpn.payment_api import create_app
 from tudasudavpn.payments import (
@@ -602,7 +603,8 @@ def test_lava_web_checkout_requires_email_and_never_recreates_invoice(setup):
             published=True, admin_only=True,
         ))
     lava_client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
-    lava = LavaBilling(legacy.engine, lava_client, "merchant", uuid4())
+    lava = LavaBilling(legacy.engine, lava_client, "merchant", uuid4(),
+                       email_cipher=Fernet(Fernet.generate_key()))
     settings = CheckoutSettings(
         "https://store.example.invalid", "x" * 48, "99", "synthetic", frozenset({456}),
     )
@@ -640,6 +642,8 @@ def test_lava_web_checkout_requires_email_and_never_recreates_invoice(setup):
             first.headers["location"]
         )
         assert calls == ["POST"] and not gateway.keys
+        assert 'value="buyer@example.invalid"' in customer.get("/").text
+        assert "buyer@example.invalid" not in admin.get("/").text
         with lava.engine.connect() as db:
             order_id = db.scalar(sa.select(orders.c.id).where(lava.scope()))
         status = customer.get(f"/orders/{order_id}")
@@ -736,5 +740,41 @@ def test_lava_plain_email_lookup_is_scoped_and_expires_old_drafts(setup):
             db.execute(orders.update().where(orders.c.id == first).values(status="review"))
         row, = lookup(owner, True, True)
         assert row["attempted"] and row["status"] == "review"
+    finally:
+        client.http.close()
+
+
+
+def test_lava_buyer_email_is_encrypted_and_reused_without_duplicate_writes(setup):
+    legacy, _, _, plan_id = setup
+    invoice_id, order_id = uuid4(), uuid4()
+    calls = []
+
+    def remote(request):
+        calls.append(request.method)
+        return httpx.Response(201, json={
+            "id": str(invoice_id), "status": "new",
+            "paymentUrl": "https://checkout.example.invalid",
+        })
+
+    client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
+    cipher = Fernet(Fernet.generate_key())
+    lava = LavaBilling(legacy.engine, client, "merchant", uuid4(), email_cipher=cipher)
+    try:
+        assert lava.saved_email(123) is None
+        lava.create_order(order_id, 123, plan_id, 1, "https://shop.example.invalid")
+        with pytest.raises(ValueError):
+            lava.start_invoice(order_id, "bad address")
+        assert lava.saved_email(123) is None
+        lava.start_invoice(order_id, "buyer@example.invalid")
+        assert lava.saved_email(123) == "buyer@example.invalid"
+        assert lava.saved_email(456) is None
+        with lava.engine.connect() as db:
+            ciphertext = db.scalar(sa.select(buyer_emails.c.encrypted_email))
+        assert b"buyer@example.invalid" not in ciphertext
+        assert cipher.decrypt(ciphertext) == b"123:buyer@example.invalid"
+        lava.start_invoice(order_id, "other@example.invalid")
+        assert lava.saved_email(123) == "buyer@example.invalid"
+        assert calls == ["POST"]
     finally:
         client.http.close()

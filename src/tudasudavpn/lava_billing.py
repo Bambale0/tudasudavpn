@@ -5,11 +5,12 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import sqlalchemy as sa
+from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.dialects.postgresql import insert
 
 from tudasudavpn.bot_store import metadata, plans, users
 from tudasudavpn.lava_top import AmbiguousInvoice, LavaTop
-from tudasudavpn.payments import Billing, OrderConflict, Payment, orders
+from tudasudavpn.payments import Billing, OrderConflict, Payment, PaymentError, orders
 
 log = logging.getLogger(__name__)
 POLL_INTERVAL = timedelta(seconds=15)
@@ -25,11 +26,23 @@ attempts = sa.Table(
 )
 
 
+buyer_emails = sa.Table(
+    "lava_buyer_emails", metadata,
+    sa.Column("user_id", sa.ForeignKey(users.c.id, ondelete="CASCADE"), primary_key=True),
+    sa.Column("encrypted_email", sa.LargeBinary(), nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False,
+              server_default=sa.func.now()),
+)
+
+
 class LavaBilling(Billing):
     provider_name = "lava_top"
     test_mode = False
 
-    def __init__(self, engine, client: LavaTop, merchant: str, offer: UUID):
+    def __init__(
+        self, engine, client: LavaTop, merchant: str, offer: UUID,
+        *, email_cipher: Fernet | None = None,
+    ):
         if not 1 <= len(merchant) <= 64 or not merchant.isascii():
             raise ValueError("Lava merchant scope required")
         self.engine = engine
@@ -38,6 +51,36 @@ class LavaBilling(Billing):
         self.http = client.http
         self.shop_id = merchant
         self.offer = offer
+        self.email_cipher = email_cipher
+
+    def saved_email(self, user_id: int) -> str | None:
+        if self.email_cipher is None:
+            return None
+        with self.engine.connect() as db:
+            value = db.scalar(sa.select(buyer_emails.c.encrypted_email).where(
+                buyer_emails.c.user_id == user_id,
+            ))
+        if value is None:
+            return None
+        try:
+            owner, email = self.email_cipher.decrypt(value).decode("utf-8").split(":", 1)
+            if owner != str(user_id):
+                raise ValueError("Email owner mismatch")
+            self.client.validate_email(email)
+            return email
+        except (InvalidToken, ValueError, UnicodeError):
+            raise PaymentError("Saved payment email unavailable") from None
+
+    def _save_email(self, db, user_id: int, email: str) -> None:
+        if self.email_cipher is None:
+            return
+        encrypted = self.email_cipher.encrypt(f"{user_id}:{email}".encode("utf-8"))
+        db.execute(insert(buyer_emails).values(
+            user_id=user_id, encrypted_email=encrypted,
+        ).on_conflict_do_update(
+            index_elements=[buyer_emails.c.user_id],
+            set_={"encrypted_email": encrypted, "updated_at": sa.func.now()},
+        ))
 
     def recent_bot_email_orders(
         self, user_id: int, return_url: str, *, admin_access: bool,
@@ -89,6 +132,7 @@ class LavaBilling(Billing):
             ).on_conflict_do_nothing().returning(attempts.c.order_id))
             if claimed is None:
                 return row
+            self._save_email(db, row["user_id"], email)
             # Suppress recovery while the original HTTP request may still be in flight.
             db.execute(orders.update().where(orders.c.id == order_id).values(
                 status="review", next_check=sa.func.now() + timedelta(seconds=45),
