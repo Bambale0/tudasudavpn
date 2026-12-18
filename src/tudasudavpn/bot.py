@@ -220,6 +220,7 @@ def build_router(
     payment_test: bool = True,
     live_billing: Billing | None = None,
     lava_billing: LavaBilling | None = None,
+    lava_admin_only: bool = False,
 ) -> Router:
     router = Router()
     payment_billing = (test_billing if payment_test else live_billing) if (
@@ -1124,7 +1125,10 @@ def build_router(
     async def lava_payment(callback: CallbackQuery) -> None:
         message, user_id = callback.message, callback.from_user.id
         if (lava_billing is None or not isinstance(message, Message)
-                or not is_private(message, user_id)):
+                or not is_private(message, user_id)
+                or (lava_admin_only and not can_admin(
+                    user_id, message.chat.type, settings.admin_ids,
+                ))):
             await callback.answer("Доступ запрещён.", show_alert=True)
             return
         await callback.answer()
@@ -1146,6 +1150,7 @@ def build_router(
                 lava_billing.create_order, order_id, user_id, plan_id, revision,
                 f"https://t.me/{bot_user.username}",
                 admin_access=can_admin(user_id, message.chat.type, settings.admin_ids),
+                admin_only_required=lava_admin_only,
             )
         except PaymentError:
             await message.answer("Заказ недоступен. Откройте актуальный список тарифов.")
@@ -1166,7 +1171,10 @@ def build_router(
         actor, reply = message.from_user, message.reply_to_message
         if (lava_billing is None or actor is None or not is_private(message, actor.id)
                 or reply is None or reply.from_user is None
-                or reply.from_user.id != message.bot.id):
+                or reply.from_user.id != message.bot.id
+                or (lava_admin_only and not can_admin(
+                    actor.id, message.chat.type, settings.admin_ids,
+                ))):
             return
         try:
             header = reply.text.splitlines()[0]
@@ -1179,6 +1187,7 @@ def build_router(
             order = await asyncio.to_thread(
                 lava_billing.start_invoice, order_id, email,
                 admin_access=can_admin(actor.id, message.chat.type, settings.admin_ids),
+                admin_only_required=lava_admin_only,
             )
         except ValueError:
             await message.answer("Укажите корректный email в ответе на исходный запрос.")
@@ -1644,7 +1653,7 @@ def build_router(
                 (f"{label} · {plan.name[:35]}", f"{payment_action}:{plan.id:x}:{plan.revision:x}")
                 for plan in plans[:PAGE_SIZE]
             )
-        if not admin and lava_billing is not None and lines:
+        if not admin and lava_billing is not None and not lava_admin_only and lines:
             guide = "Выберите тариф. Для оформления оплаты потребуется email."
             buttons.extend(
                 (f"Lava.top · {plan.name[:35]}", f"lava_pay:{plan.id:x}:{plan.revision:x}")
@@ -2703,8 +2712,9 @@ async def main() -> None:
                 and os.environ.get(f"BOT_YOOKASSA_{mode}") == "1"
                 and os.environ.get(f"YOOKASSA_{mode}_ENABLED") == "1"):
             payment_billing = billing_from_env()
+        lava_admin_only = os.environ.get("BOT_LAVA_ADMIN_SMOKE") == "1"
         if (selected_provider == "lava_top" and not payment_test
-                and os.environ.get("BOT_LAVA_LIVE") == "1"):
+                and (os.environ.get("BOT_LAVA_LIVE") == "1" or lava_admin_only)):
             lava_billing = lava_from_env()
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
@@ -2722,7 +2732,8 @@ async def main() -> None:
                          subscription_links,
                          test_billing=payment_billing if payment_test else None,
                          live_billing=payment_billing if not payment_test else None,
-                         payment_test=payment_test, lava_billing=lava_billing),
+                         payment_test=payment_test, lava_billing=lava_billing,
+                         lava_admin_only=lava_admin_only),
         )
         async with Bot(token=settings.bot_token) as bot:
             await dispatcher.start_polling(

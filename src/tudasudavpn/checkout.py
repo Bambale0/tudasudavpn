@@ -46,6 +46,7 @@ class CheckoutSettings:
     telegram_client_id: str
     telegram_client_secret: str = field(repr=False)
     admin_ids: frozenset[int] = frozenset()
+    admin_smoke_only: bool = False
 
     def __post_init__(self):
         parsed = urlsplit(https_url(self.origin))
@@ -161,6 +162,8 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
             allowed = can_purchase(db, request.session["user_id"])
             admin_access = lava and request.session['user_id'] in settings.admin_ids
             visibility = sa.true() if admin_access else ~plans.c.admin_only
+            if settings.admin_smoke_only:
+                visibility = plans.c.admin_only if admin_access else sa.false()
             available = db.execute(sa.select(
                 plans.c.id, plans.c.revision, plans.c.name, plans.c.duration_days,
                 plans.c.price_kopecks,
@@ -314,6 +317,7 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
                 order_id, request.session["user_id"], plan_id, revision,
                 f"{settings.origin}{location}", promo_code=promo_code or None,
                 admin_access=lava and request.session["user_id"] in settings.admin_ids,
+                admin_only_required=settings.admin_smoke_only,
             )
         except OrderConflict:
             return page(
@@ -327,6 +331,7 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
             order = (
                 billing.start_invoice(
                     order_id, email, admin_access=request.session["user_id"] in settings.admin_ids,
+                    admin_only_required=settings.admin_smoke_only,
                 ) if lava else billing.reconcile(order_id)
             )
         except PaymentError:
@@ -422,6 +427,7 @@ def app_factory() -> FastAPI:
         os.environ["CHECKOUT_ORIGIN"], os.environ["CHECKOUT_SESSION_KEY"],
         os.environ["TELEGRAM_LOGIN_CLIENT_ID"], os.environ["TELEGRAM_LOGIN_CLIENT_SECRET"],
         parse_admin_ids(os.environ.get("ADMIN_IDS", "")),
+        os.environ.get("LAVA_ADMIN_SMOKE_ONLY") == "1",
     )
     if new_order_provider() == "lava_top":
         registry = billing_registry_from_env()

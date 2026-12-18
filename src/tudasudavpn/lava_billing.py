@@ -38,7 +38,10 @@ class LavaBilling(Billing):
         self.shop_id = merchant
         self.offer = offer
 
-    def start_invoice(self, order_id: UUID, email: str, *, admin_access: bool = False):
+    def start_invoice(
+        self, order_id: UUID, email: str, *, admin_access: bool = False,
+        admin_only_required: bool = False,
+    ):
         """One irreversible POST claim per order; never replay a lost response."""
         self.client.validate_email(email)
         with self.engine.begin() as db:
@@ -50,7 +53,7 @@ class LavaBilling(Billing):
             restricted = db.scalar(sa.select(plans.c.admin_only).where(
                 plans.c.id == row["plan_id"],
             ))
-            if restricted and not admin_access:
+            if (restricted and not admin_access) or (admin_only_required and not restricted):
                 raise OrderConflict("Tariff unavailable")
             if row["provider_id"] or row["status"] in {"paid", "canceled"}:
                 return row

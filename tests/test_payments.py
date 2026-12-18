@@ -618,6 +618,18 @@ def test_lava_web_checkout_requires_email_and_never_recreates_invoice(setup):
         admin = TestClient(app, base_url=settings.origin, follow_redirects=False)
         assert admin.get("/auth/telegram/callback").status_code == 303
         assert "Admin-only smoke" in admin.get("/").text
+        smoke_settings = CheckoutSettings(
+            settings.origin, settings.session_key, "99", "synthetic", frozenset({456}), True,
+        )
+        smoke_app = checkout_app(lava, smoke_settings, login)
+        smoke_admin = TestClient(smoke_app, base_url=settings.origin, follow_redirects=False)
+        assert smoke_admin.get("/auth/telegram/callback").status_code == 303
+        smoke_catalog = smoke_admin.get("/").text
+        assert "Admin-only smoke" in smoke_catalog and "<h2>Test</h2>" not in smoke_catalog
+        login.user_id = 123
+        smoke_public = TestClient(smoke_app, base_url=settings.origin, follow_redirects=False)
+        assert smoke_public.get("/auth/telegram/callback").status_code == 303
+        assert 'name="intent"' not in smoke_public.get("/").text
         intent, = re.findall(r'name="intent" value="([^"]+)"', catalog.text)
         assert customer.post("/orders", data={"intent": intent}).status_code == 422
         assert not calls
@@ -657,6 +669,10 @@ def test_admin_only_tariff_checks_authorization_again_before_invoice(setup):
             "paymentUrl": "https://checkout.example.invalid",
         })
 
+    # Closed smoke must reject regular tariffs even for an administrator.
+    with pytest.raises(OrderConflict):
+        legacy.create_order(uuid4(), 123, plan_id, 1, "https://shop.example.invalid",
+                            admin_access=True, admin_only_required=True)
     with legacy.engine.begin() as db:
         db.execute(plans.update().where(plans.c.id == plan_id).values(
             admin_only=True, price_kopecks=10000, duration_days=1,
