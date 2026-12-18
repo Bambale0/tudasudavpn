@@ -231,7 +231,7 @@ def test_live_checkout_buttons_initialize_only_live_orders():
     asyncio.run(scenario())
 
 
-def test_disabled_checkout_displays_no_purchase_callback():
+def test_disabled_checkout_keeps_purchase_button_without_creating_order():
     async def scenario():
         store = AsyncMock(spec=BotStore)
         store.list_plans.return_value = [Plan(
@@ -242,12 +242,16 @@ def test_disabled_checkout_displays_no_purchase_callback():
             client = telegram(bot, store, payment_test=False)
             _, catalog = await client.send("vpn:catalog:0")
             assert "временно недоступна" in catalog.text
-            assert all(
-                "_pay:" not in (button.callback_data or "")
-                for row in catalog.reply_markup.inline_keyboard for button in row
-            )
+            button = catalog.reply_markup.inline_keyboard[0][0]
+            assert button.text == "Оформить · Базовая"
+            assert button.callback_data == "vpn:lava_pay:6:2"
+            unavailable, = await client.send(button.callback_data)
+            assert unavailable.show_alert and "временно недоступна" in unavailable.text
+            denied, = await client.send(button.callback_data, chat_type="group", chat_id=-1)
+            assert denied.show_alert and denied.text == "Доступ запрещён."
             denied, = await client.send("vpn:live_pay:6:2")
             assert denied.show_alert
+            store.register.assert_not_awaited()
 
     asyncio.run(scenario())
 
@@ -407,10 +411,24 @@ def test_private_menu_with_postgres(database_url):
                 _, first = await client.send("vpn:catalog:0")
                 assert "Тариф 0" in first.text and "Тариф 8" not in first.text
                 assert "1000.00 ₽" in first.text and "⭐" not in first.text
-                assert first.reply_markup.inline_keyboard[0][0].callback_data == "vpn:catalog:1"
+                first_actions = [
+                    b.callback_data for row in first.reply_markup.inline_keyboard for b in row
+                ]
+                assert len([action for action in first_actions if ":lava_pay:" in action]) == 8
+                assert "vpn:catalog:1" in first_actions
                 _, second = await client.send("vpn:catalog:1")
                 assert "Тариф 8" in second.text and "Тариф 9" not in second.text
                 assert "Тариф 10" not in second.text
+                async with isolated.begin() as connection:
+                    await connection.execute(plans.insert().values(
+                        name="Контрольная оплата", price_stars=1, duration_days=1,
+                        price_kopecks=10000, published=True, admin_only=True,
+                    ))
+                _, public = await client.send("vpn:catalog:1")
+                assert "Контрольная оплата" not in public.text
+                _, admin_catalog = await client.send("vpn:catalog:1", user=ADMIN)
+                assert "Контрольная оплата" in admin_catalog.text
+                assert "100.00 ₽" in admin_catalog.text
                 _, support = await client.send("vpn:support")
                 assert "@test_support" in support.text and "Мои обращения" in support.text
                 _, instructions = await client.send("vpn:instructions")
@@ -1681,9 +1699,26 @@ def test_admin_payment_tariff_card_requires_admin_and_live_lava():
 
         lava.create_order.side_effect = create
         async with Bot("12345:synthetic") as bot:
-            store.list_plans.return_value = []
+            public_plan = Plan("Базовая", 30, 1, True, 7, 2, 100000)
+
+            async def list_plans(*args, include_admin_only=False, **kwargs):
+                return [public_plan, plan] if include_admin_only else [public_plan]
+
+            store.list_plans.side_effect = list_plans
             client = telegram(bot, store, payment_test=False, lava_billing=lava,
                               lava_admin_only=True)
+            _, public_catalog = await client.send("vpn:catalog:0")
+            assert "Контрольная оплата" not in public_catalog.text
+            public_button = public_catalog.reply_markup.inline_keyboard[0][0]
+            assert public_button.callback_data == "vpn:lava_pay:7:2"
+            unavailable, = await client.send(public_button.callback_data)
+            assert unavailable.show_alert and "временно недоступна" in unavailable.text
+            lava.create_order.assert_not_called()
+            _, admin_catalog = await client.send("vpn:catalog:0", user=ADMIN)
+            assert "Контрольная оплата" in admin_catalog.text
+            assert "vpn:lava_pay:6:2" in {
+                b.callback_data for row in admin_catalog.reply_markup.inline_keyboard for b in row
+            }
             denied, = await client.send("vpn:admin:plan:6", user=USER)
             assert denied.show_alert
             _, card = await client.send("vpn:admin:plan:6", user=ADMIN)
@@ -1695,5 +1730,12 @@ def test_admin_payment_tariff_card_requires_admin_and_live_lava():
             responses = await client.send("vpn:lava_pay:6:2", user=ADMIN)
             assert isinstance(responses[-1].reply_markup, ForceReply)
             assert lava.create_order.call_args.kwargs["admin_access"] is True
+            client = telegram(bot, store, payment_test=False)
+            _, disabled_card = await client.send("vpn:admin:plan:6", user=ADMIN)
+            assert "vpn:lava_pay:6:2" in {
+                b.callback_data for row in disabled_card.reply_markup.inline_keyboard for b in row
+            }
+            alert, = await client.send("vpn:lava_pay:6:2", user=ADMIN)
+            assert alert.show_alert and "временно недоступна" in alert.text
 
     asyncio.run(scenario())
