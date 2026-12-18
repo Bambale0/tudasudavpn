@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tudasudavpn.bot_store import metadata, plans, users
 from tudasudavpn.promotions import PromoConflict, normalize_code, promotions
+
+# python -m must share the same metadata and classes as registry imports.
+if __name__ == "__main__":
+    sys.modules["tudasudavpn.payments"] = sys.modules[__name__]
 
 log = logging.getLogger(__name__)
 orders = sa.Table(
@@ -469,6 +474,15 @@ def payment_test_mode() -> bool:
     if mode not in {"test", "live"}:
         raise ValueError("Invalid YooKassa mode")
     return mode == "test"
+
+
+def new_order_provider() -> str:
+    """Select the sole provider for new sales independently of legacy polling."""
+    default = "lava_top" if os.environ.get("LAVA_LIVE_ENABLED") == "1" else "yookassa"
+    provider = os.environ.get("PAYMENT_NEW_PROVIDER", default)
+    if provider not in {"lava_top", "yookassa"}:
+        raise ValueError("Invalid new payment provider")
+    return provider
 
 
 def billing_from_env() -> Billing:

@@ -1630,7 +1630,11 @@ def test_lava_checkout_private_email_and_owned_manual_check():
             )
             _, catalog = await client.send("vpn:catalog:0")
             buttons = {b.callback_data for row in catalog.reply_markup.inline_keyboard for b in row}
-            assert {"vpn:live_pay:6:2", "vpn:lava_pay:6:2"} <= buttons
+            assert "vpn:lava_pay:6:2" in buttons
+            assert "vpn:live_pay:6:2" not in buttons
+            denied, = await client.send("vpn:live_pay:6:2")
+            assert denied.show_alert
+            billing.create_order.assert_not_called()
             denied, = await client.send("vpn:lava_pay:6:2", chat_type="group", chat_id=-1)
             assert denied.show_alert
             lava.create_order.assert_not_called()

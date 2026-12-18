@@ -120,7 +120,7 @@ class LavaBilling(Billing):
         if attempt is None:
             return row
         deadline = (attempt["invoice_created_at"] or attempt["started_at"]) + POLL_WINDOW
-        if not manual and now > deadline:
+        if not manual and now >= deadline:
             return self._finish_window(order_id)
         if row["provider_id"] is None:
             # A bounded history scan can recover a lost POST result, never create anew.

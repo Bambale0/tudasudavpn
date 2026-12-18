@@ -57,6 +57,7 @@ from tudasudavpn.payments import (
     OrderConflict,
     PaymentError,
     billing_from_env,
+    new_order_provider,
     payment_test_mode,
     pending_fulfillment,
     rub_text,
@@ -221,7 +222,9 @@ def build_router(
     lava_billing: LavaBilling | None = None,
 ) -> Router:
     router = Router()
-    payment_billing = test_billing if payment_test else live_billing
+    payment_billing = (test_billing if payment_test else live_billing) if (
+        lava_billing is None
+    ) else None
     if not payment_test and live_billing is not None and live_billing.test_mode is not False:
         raise ValueError("Live checkout requires live billing")
     if payment_test and lava_billing is not None:
@@ -1630,13 +1633,13 @@ def build_router(
         buttons = []
         if not admin and payment_billing is not None and lines:
             guide = "Выберите тариф ниже. Бот подготовит ссылку на оплату в ЮKassa."
-            label = "ЮKassa" if lava_billing is not None else "Оформить"
+            label = "Оформить"
             buttons.extend(
                 (f"{label} · {plan.name[:35]}", f"{payment_action}:{plan.id:x}:{plan.revision:x}")
                 for plan in plans[:PAGE_SIZE]
             )
         if not admin and lava_billing is not None and lines:
-            guide = "Выберите тариф и способ оплаты. Для Lava.top потребуется email."
+            guide = "Выберите тариф. Для оформления оплаты потребуется email."
             buttons.extend(
                 (f"Lava.top · {plan.name[:35]}", f"lava_pay:{plan.id:x}:{plan.revision:x}")
                 for plan in plans[:PAGE_SIZE]
@@ -2680,10 +2683,13 @@ async def main() -> None:
     try:
         payment_test = payment_test_mode()
         mode = "TEST" if payment_test else "LIVE"
-        if (os.environ.get(f"BOT_YOOKASSA_{mode}") == "1"
+        selected_provider = new_order_provider()
+        if (selected_provider == "yookassa"
+                and os.environ.get(f"BOT_YOOKASSA_{mode}") == "1"
                 and os.environ.get(f"YOOKASSA_{mode}_ENABLED") == "1"):
             payment_billing = billing_from_env()
-        if not payment_test and os.environ.get("BOT_LAVA_LIVE") == "1":
+        if (selected_provider == "lava_top" and not payment_test
+                and os.environ.get("BOT_LAVA_LIVE") == "1"):
             lava_billing = lava_from_env()
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()

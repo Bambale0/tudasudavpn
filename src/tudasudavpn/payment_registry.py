@@ -52,7 +52,10 @@ class BillingRegistry:
             )).mappings().one_or_none()
         if row is None:
             raise OrderConflict("Unknown payment")
-        return self.for_row(row).provider.get(payment_id)
+        payment = self.for_row(row).provider.get(payment_id)
+        if payment.order_id != row["id"] or payment.id != payment_id:
+            raise OrderConflict("Payment identity conflict")
+        return payment
 
     def apply(self, payment):
         row = self.order(payment.order_id)
