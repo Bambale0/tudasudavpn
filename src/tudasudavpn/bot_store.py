@@ -182,10 +182,13 @@ class BotStore:
 
     async def list_plans(
         self, offset: int, limit: int, *, include_hidden: bool, rub_only: bool = False,
+        include_admin_only: bool = False,
     ) -> list[Plan]:
         query = sa.select(*plan_columns()).order_by(plans.c.id).offset(offset).limit(limit)
         if not include_hidden:
-            query = query.where(plans.c.published, ~plans.c.admin_only)
+            query = query.where(plans.c.published)
+            if not include_admin_only:
+                query = query.where(~plans.c.admin_only)
         if rub_only:
             query = query.where(plans.c.price_kopecks > 0)
         async with self.engine.connect() as connection:

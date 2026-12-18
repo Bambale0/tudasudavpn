@@ -87,13 +87,16 @@ The regression tests use synthetic API responses, not real provider payments.
 
 ## Restricted payment smoke tariff
 
-Migration 0033 creates one 100 RUB, one-day tariff that is visible only in
-administrator plan management and to authenticated ADMIN_IDS on the
-independent Lava storefront. Do not publish it to ordinary customers.
+Migration 0033 creates one 100 RUB, one-day tariff that is visible only to
+ADMIN_IDS in Telegram and to authenticated ADMIN_IDS on the independent
+Lava storefront. Do not publish it to ordinary customers.
 For a closed smoke, use LAVA_ADMIN_SMOKE_ONLY=1 on the independent storefront
 with ADMIN_IDS set; ordinary purchase intents fail closed. For an authorized
-bot test channel, BOT_LAVA_ADMIN_SMOKE=1 exposes only the restricted tariff
-in the admin card, while BOT_LAVA_LIVE=0 keeps public bot checkout off. Both order creation and invoice creation
+bot test channel, BOT_LAVA_ADMIN_SMOKE=1 permits checkout only for the restricted tariff.
+Published RUB tariffs always have a purchase button in the Telegram catalog;
+when checkout is disabled, clicking it explains that payment is unavailable.
+Only ADMIN_IDS see the restricted tariff in their normal catalog or admin card.
+BOT_LAVA_LIVE=0 still keeps public bot checkout off. Both order creation and invoice creation
 recheck server-side administrator access; forged callbacks do not grant it.
 No invoice or real payment is created by the migration. The tariff may be
 hidden or its price edited using the existing audited admin actions.

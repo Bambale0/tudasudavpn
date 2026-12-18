@@ -1124,12 +1124,13 @@ def build_router(
     ))
     async def lava_payment(callback: CallbackQuery) -> None:
         message, user_id = callback.message, callback.from_user.id
-        if (lava_billing is None or not isinstance(message, Message)
-                or not is_private(message, user_id)
-                or (lava_admin_only and not can_admin(
-                    user_id, message.chat.type, settings.admin_ids,
-                ))):
+        if not isinstance(message, Message) or not is_private(message, user_id):
             await callback.answer("Доступ запрещён.", show_alert=True)
+            return
+        if lava_billing is None or (lava_admin_only and not can_admin(
+            user_id, message.chat.type, settings.admin_ids,
+        )):
+            await callback.answer("Оплата временно недоступна. Попробуйте позже.", show_alert=True)
             return
         await callback.answer()
         bot_user = await callback.bot.get_me()
@@ -1617,9 +1618,11 @@ def build_router(
             return
         await show_customer(message, user_id)
 
-    async def show_plans(message: Message, page: int, *, admin: bool) -> None:
+    async def show_plans(message: Message, page: int, *, admin: bool, user_id: int) -> None:
+        control_access = can_admin(user_id, message.chat.type, settings.admin_ids)
         plans = await store.list_plans(
             page * PAGE_SIZE, PAGE_SIZE + 1, include_hidden=admin, rub_only=not admin,
+            include_admin_only=control_access and payment_billing is None,
         )
         lines = []
         for plan in plans[:PAGE_SIZE]:
@@ -1653,10 +1656,14 @@ def build_router(
                 (f"{label} · {plan.name[:35]}", f"{payment_action}:{plan.id:x}:{plan.revision:x}")
                 for plan in plans[:PAGE_SIZE]
             )
-        if not admin and lava_billing is not None and not lava_admin_only and lines:
-            guide = "Выберите тариф. Для оформления оплаты потребуется email."
+        if not admin and payment_billing is None and lines:
+            if lava_billing is not None:
+                if not lava_admin_only:
+                    guide = "Выберите тариф. Для оформления оплаты потребуется email."
+                elif control_access:
+                    guide = "Доступна контрольная оплата. Оплата обычных тарифов пока недоступна."
             buttons.extend(
-                (f"Lava.top · {plan.name[:35]}", f"lava_pay:{plan.id:x}:{plan.revision:x}")
+                (f"Оформить · {plan.name[:35]}", f"lava_pay:{plan.id:x}:{plan.revision:x}")
                 for plan in plans[:PAGE_SIZE]
             )
         if admin:
@@ -1759,7 +1766,7 @@ def build_router(
         target = 0 if plan.published else 1
         test_payment = (
             ((("Контрольная оплата Lava.top", f"lava_pay:{plan.id:x}:{plan.revision:x}"),),)
-            if plan.admin_only and plan.published and rub and lava_billing is not None
+            if plan.admin_only and plan.published and rub
             else ()
         )
         await answer_menu(
@@ -2327,7 +2334,9 @@ def build_router(
         elif action.startswith("admin:reviews:"):
             await show_reviews(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith(("catalog:", "admin:catalog:")):
-            await show_plans(message, int(action.rsplit(":", 1)[1]), admin=admin_action)
+            await show_plans(
+                message, int(action.rsplit(":", 1)[1]), admin=admin_action, user_id=user_id,
+            )
         elif action.startswith("admin:nodes:"):
             await show_nodes(message, int(action.rsplit(":", 1)[1]))
         elif action.startswith("admin:node:"):
