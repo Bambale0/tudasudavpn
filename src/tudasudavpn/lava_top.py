@@ -3,7 +3,7 @@
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID
 
@@ -131,13 +131,18 @@ class LavaTop:
             raise PaymentError("Lava invoice verification unavailable") from None
 
 
-    def find_invoice(self, order_id: UUID, *, since: datetime, until: datetime) -> UUID | None:
+    def find_invoice(
+        self, order_id: UUID, *, since: datetime, until: datetime,
+        deadline: datetime | None = None,
+    ) -> UUID | None:
         """Recover a lost POST result, never use a partial or ambiguous history scan."""
         found: set[UUID] = set()
         seen: set[UUID] = set()
         expected_total = None
         try:
             for page in range(1, 11):
+                if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                    raise ValueError("Automatic invoice history window expired")
                 response = self.http.get("/api/v2/invoices", params=[
                     ("beginDate", since.isoformat()), ("endDate", until.isoformat()),
                     ("currencies", "RUB"), ("invoiceTypes", "INVOICE"),

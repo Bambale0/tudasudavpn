@@ -126,6 +126,7 @@ class LavaBilling(Billing):
             # A bounded history scan can recover a lost POST result, never create anew.
             found = self.client.find_invoice(
                 order_id, since=attempt["started_at"] - timedelta(minutes=1), until=now,
+                deadline=None if manual else deadline,
             )
             if found is None:
                 return row
@@ -141,6 +142,8 @@ class LavaBilling(Billing):
                     provider_id=found,
                 ))
             row = self.order(order_id)
+        if not manual and datetime.now(timezone.utc) >= deadline:
+            return self._finish_window(order_id)
         payment = self.get(row["provider_id"])
         self.apply(payment)
         # Shared Billing.apply has YooKassa-specific backoff. Override it for Lava.

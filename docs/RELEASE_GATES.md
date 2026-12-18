@@ -54,12 +54,13 @@ prove the deployed Telegram bot, Xray REALITY or physical device flows.
 
 ## Commercial activation (separately authorized)
 
-A real authorized YooKassa test shop and public HTTPS return/OAuth origin,
-test payment/refund/reconciliation smoke, receipt/fiscalization and policy
-review, operational review of partial refunds/disputes and referral clawback,
-and production credential/configuration review remain gates. The current
-adapter supports explicit test/live scope. Live activation still requires the
-approved node pool and the cutover procedure in PAYMENTS.md. In-Telegram digital
+A real authorized Lava.top merchant with a dynamic-price RUB offer and public
+HTTPS return/OAuth origin, live payment and polling/reconciliation smoke,
+receipt/fiscalization and policy review, manual refund/dispute reconciliation
+and referral clawback procedure, and protected production configuration
+remain gates. Do not remove historical YooKassa records or credentials needed
+for unresolved orders. Live activation requires the approved node pool and
+cutover procedure in LAVA_TOP.md, plus the legacy scope rules in PAYMENTS.md. In-Telegram digital
 sales must follow the Telegram Stars requirement. No live sales before approval.
 
 Operators can inspect **На проверке** in the private admin menu: unresolved

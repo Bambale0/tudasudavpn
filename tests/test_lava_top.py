@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import httpx
@@ -98,3 +99,18 @@ def test_authenticated_lookup_returns_exact_minor_units_not_a_grant():
     assert result.id == invoice
     assert result.status == "COMPLETED"
     assert result.amount_kopecks == 100001
+
+
+def test_automatic_history_scan_does_not_start_after_deadline():
+    now = datetime.now(timezone.utc)
+    calls = []
+
+    def remote(request):
+        calls.append(request)
+        return httpx.Response(200, json={"items": [], "total": 0, "page": 1})
+
+    client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
+    with client.http, pytest.raises(PaymentError):
+        client.find_invoice(uuid4(), since=now - timedelta(minutes=5), until=now,
+                            deadline=now)
+    assert calls == []
