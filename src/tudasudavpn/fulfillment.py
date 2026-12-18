@@ -175,6 +175,7 @@ class Fulfillment:
             payment.id == order["provider_id"] and payment.order_id == order_id
             and payment.amount == order["amount_kopecks"] and payment.test is self.test_mode
             and payment.status == "succeeded" and payment.paid and not payment.refunded
+            and payment.paid_seconds == order["lava_paid_seconds"]
         )
 
         with self.engine.begin() as db:
@@ -520,9 +521,10 @@ class Fulfillment:
             return "waiting_node_admission"
         try:
             base = max(now, previous["expires_at"]) if previous is not None else now
-            expiry = datetime.fromtimestamp(
-                int((base + timedelta(days=row["duration_days"])).timestamp()), timezone.utc,
-            )
+            paid_seconds = row.get("lava_paid_seconds")
+            duration = (timedelta(seconds=paid_seconds) if paid_seconds is not None
+                        else timedelta(days=row["duration_days"]))
+            expiry = datetime.fromtimestamp(int((base + duration).timestamp()), timezone.utc)
         except (OverflowError, OSError, ValueError):
             return review("invalid_subscription_duration")
         if current is None:

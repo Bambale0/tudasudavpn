@@ -65,12 +65,62 @@ fixed monthly RUB price with an authenticated API GET, then atomically stores
 the mapping in `bot_settings.lava_monthly_offers` with the tariff revision and
 amount. A failed verification leaves the previous catalog intact. A changed
 tariff revision or provider price invalidates the binding; reverify after a
-plan edit. Names are not used to select the offer. The command creates no
-invoice and cannot start recurring payments. It does not activate the
-subscription adapter in the bot or worker. Before enabling automatic
-renewals, implement durable consent, one active contract per customer,
-independent verification and ledger entries for renewal invoices, calendar
-period fulfillment, owner-bound cancellation and real end-to-end testing.
+plan edit. Names are not used to select the offer. The command creates no invoice and cannot start recurring payments.
+
+## Monthly subscription lifecycle
+
+The recurring catalog is separate from one-time CARD/SBP checkout.
+`LAVA_RECURRING_ENABLED=0` (default) disables **new** monthly purchases.
+`LAVA_RECURRING_ADMIN_ONLY=1` (default) restricts monthly purchases to
+`ADMIN_IDS` when the feature is enabled. Both ordinary RUB routes are unchanged.
+The dedicated email encryption key must be configured before opening recurring sales.
+Existing contracts remain reconcilable and cancellable when new sales are disabled.
+
+The bot displays the monthly price, billing interval and cancellation terms,
+and requires the customer to explicitly select and confirm monthly card
+billing before opening Lava. The authenticated web storefront similarly
+requires a monthly consent checkbox. Monthly offers are fixed-price; SBP
+and promo codes remain one-time only. Lava manages debits; this application
+never charges a card directly, retries a lost POST, or converts an existing
+one-time customer to auto-renewal.
+
+Migration 0036 records the immutable offer, parent order and verified paid
+period, plus an encrypted original checkout email and consent timestamp.
+A unique open contract per customer prevents multiple subscriptions from
+duplicate or different checkout intents. A contract remains open pending
+verification of cancellation, including when a checkout response is lost.
+The original email is used for cancellation even if the customer edits
+their saved email later.
+
+Initial invoices are checked every 15 seconds for up to five minutes, as in
+one-time checkout. In addition, the recurring worker discovers known
+contracts via the authenticated subscription endpoint every five minutes.
+A late completed first invoice or renewal must be checked via its individual
+invoice endpoint, with exact amount, currency, type, parent identity and
+calendar billing period. The unique invoice ID and deterministic ledger order
+ID prevent duplicate grants. Each paid period is added to remaining prepaid
+access (or to now if expired); the verified period can be 28–31 days rather
+than a fixed 30 days. An incoherent period is held for operator review.
+The existing transactional payment outbox and VPN node ACK are required before
+access is updated. Closed contracts are checked hourly for 30 days to capture
+late provider observations. Unknown parent IDs remain in review and must be
+recovered via the owned manual check; the worker never creates a second invoice.
+
+The customer can request cancellation from “Моя подписка” or the independent
+web storefront. It is owner-bound and durable. The UI shows confirmation only
+after the provider reports a terminal subscription state; ambiguous DELETE
+requests are reconciled via authenticated reads before retry. Canceling does
+not revoke previously paid access. A revoked/blocked account requests
+cancellation of future debits while earlier paid invoices remain in the ledger
+and access-epoch fencing prevents stale entitlement restoration.
+
+Enable `LAVA_RECURRING_ENABLED=1` and keep `LAVA_RECURRING_ADMIN_ONLY=1` for
+a closed real merchant smoke. Verify first monthly receipt, access ACK,
+cancellation and the provider's renewal invoice/expiry schema. Only then open
+new monthly purchases to all customers using `LAVA_RECURRING_ADMIN_ONLY=0`.
+No test should create a real subscription or charge without the customer's
+explicit authorization. With polling-only operation, provider refund and
+chargeback review remains an operator responsibility.
 
 ## Reconciliation: no webhook
 

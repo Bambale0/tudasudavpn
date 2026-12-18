@@ -885,3 +885,80 @@ def test_lava_monthly_catalog_binding_is_exact_atomic_and_revision_bound(setup):
         assert calls and set(calls) == {"GET"}
     finally:
         client.http.close()
+
+
+def test_monthly_web_checkout_explicit_consent_and_csrf_cancellation(setup):
+    legacy, _, _, plan_id = setup
+    offer_id, parent_id = uuid4(), uuid4()
+    post_count = []
+    deleted = []
+    parent_order = None
+    canceled = False
+
+    def remote(request):
+        nonlocal parent_order, canceled
+        if request.method == "POST":
+            body = json.loads(request.content)
+            assert body["periodicity"] == "MONTHLY" and "amount" not in body
+            parent_order = body["clientUtm"]["utm_content"]
+            post_count.append(parent_order)
+            return httpx.Response(201, json={
+                "id": str(parent_id), "status": "new",
+                "paymentUrl": "https://checkout.example.invalid",
+            })
+        if request.method == "DELETE":
+            deleted.append(request.url.params["contractId"])
+            canceled = True
+            return httpx.Response(204)
+        if request.url.path == "/api/v2/products":
+            return httpx.Response(200, json={"items": [{
+                "type": "SUBSCRIPTION", "offers": [{
+                    "id": str(offer_id), "prices": [
+                        {"currency": "RUB", "periodicity": "MONTHLY", "amount": 990},
+                    ],
+                }],
+            }]})
+        assert request.url.path == f"/api/v1/subscriptions/{parent_id}"
+        return httpx.Response(200, json={
+            "id": str(parent_id), "status": "NEW", "periodicity": "MONTHLY",
+            "subscriptionStatus": "CANCELLED" if canceled else None,
+            "clientUtm": {"utm_content": parent_order},
+        })
+
+    class Login:
+        async def authorize_access_token(self, _request):
+            return {"userinfo": {"id": 123}}
+
+    lava_client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
+    lava = LavaBilling(legacy.engine, lava_client, "merchant", uuid4(),
+                       email_cipher=Fernet(Fernet.generate_key()),
+                       monthly_enabled=True, monthly_admin_only=False)
+    conf = CheckoutSettings("https://store.example.invalid", "x" * 48, "99", "synthetic")
+    try:
+        bind_monthly_offers(legacy.engine, lava.recurring, {plan_id: offer_id})
+        customer = TestClient(checkout_app(lava, conf, Login()), base_url=conf.origin,
+                              follow_redirects=False)
+        assert customer.get("/auth/telegram/callback").status_code == 303
+        catalog = customer.get("/")
+        assert 'value="MONTHLY"' in catalog.text and "monthly_consent" in catalog.text
+        intent, = re.findall(r'name="intent" value="([^"]+)"', catalog.text)
+        data = {"intent": intent, "email": "buyer@example.invalid", "payment_method": "MONTHLY"}
+        assert customer.post("/orders", data=data).status_code == 422
+        assert customer.post("/orders", data=dict(
+            data, monthly_consent="1", promo_code="PROMO",
+        )).status_code == 422
+        assert not post_count
+        result = customer.post("/orders", data=dict(data, monthly_consent="1"))
+        assert result.headers["location"] == "https://checkout.example.invalid"
+        assert len(post_count) == 1
+        status = customer.get(f"/orders/{parent_order}")
+        url = f"/orders/{parent_order}/cancel-monthly"
+        assert customer.post(url, data={"token": "forged"}).status_code == 403
+        token, = re.findall(
+            rf'action="{url}"><input type="hidden" name="token" value="([^"]+)"', status.text,
+        )
+        assert customer.post(url, data={"token": token}).status_code == 303
+        assert deleted == [str(parent_id)] and len(post_count) == 1
+        assert "Отключено" in customer.get(f"/orders/{parent_order}").text
+    finally:
+        lava_client.http.close()

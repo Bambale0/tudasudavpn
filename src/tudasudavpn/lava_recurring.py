@@ -292,9 +292,8 @@ def bind_monthly_offers(engine, api: LavaRecurring, bindings: dict[int, UUID]) -
                    .on_conflict_do_update(index_elements=[settings.c.name], set_={"value": value}))
 
 
-def configured_monthly_offer(engine, api: LavaRecurring, plan_id: int,
-                             revision: int) -> MonthlyOffer:
-    """Resolve and reverify the explicitly configured fixed-price offer; never guess by name."""
+def monthly_offer_binding(engine, plan_id: int, revision: int) -> MonthlyOffer:
+    """Resolve a current local binding; no provider call for catalog rendering."""
     with engine.connect() as db:
         row = db.execute(sa.select(plans).where(plans.c.id == plan_id)).mappings().one_or_none()
         raw = db.scalar(sa.select(settings.c.value).where(
@@ -309,7 +308,14 @@ def configured_monthly_offer(engine, api: LavaRecurring, plan_id: int,
         offer_id = UUID(entry["offer_id"])
     except (ValueError, KeyError, TypeError, AttributeError):
         raise PaymentError("Monthly offer unavailable or stale") from None
-    return api.verify_monthly_offer(offer_id, row["price_kopecks"])
+    return MonthlyOffer(offer_id, row["price_kopecks"])
+
+
+def configured_monthly_offer(engine, api: LavaRecurring, plan_id: int,
+                             revision: int) -> MonthlyOffer:
+    """Resolve and reverify the explicitly configured fixed-price offer."""
+    offer = monthly_offer_binding(engine, plan_id, revision)
+    return api.verify_monthly_offer(offer.id, offer.amount_kopecks)
 
 
 def main() -> None:

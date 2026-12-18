@@ -27,7 +27,6 @@ from tudasudavpn.lava_billing import LavaBilling
 from tudasudavpn.payment_registry import billing_registry_from_env
 from tudasudavpn.payments import (
     Billing,
-    OrderConflict,
     PaymentError,
     billing_from_env,
     https_url,
@@ -191,13 +190,29 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
                 '</label><br><small>Email сохранится для следующих покупок.</small><br>'
                 if lava else ""
             )
-            methods = (
-                '<fieldset><legend>Способ оплаты</legend>'
-                '<label><input type="radio" name="payment_method" value="CARD" required> '
-                'Банковская карта</label><br>'
-                '<label><input type="radio" name="payment_method" value="SBP" required> '
-                'СБП</label></fieldset>' if lava else ""
-            )
+            methods = ""
+            if lava:
+                methods = (
+                    '<fieldset><legend>Способ оплаты</legend>'
+                    '<label><input type="radio" name="payment_method" value="CARD" required> '
+                    'Банковская карта</label><br>'
+                    '<label><input type="radio" name="payment_method" value="SBP" required> '
+                    'СБП</label>'
+                )
+                monthly_offer = billing.monthly_option(
+                    plan.id, plan.revision, admin_access=admin_access,
+                )
+                if monthly_offer is not None:
+                    methods += (
+                        '<br><label><input type="radio" name="payment_method" value="MONTHLY"> '
+                        f'Автопродление картой: {amount // 100}.{amount % 100:02d} ₽/мес.'
+                        '</label><br><label><input type="checkbox" '
+                        'name="monthly_consent" value="1"> '
+                        'Согласен на ежемесячные списания до отключения автопродления. '
+                        'Оплаченный доступ сохраняется после отключения. '
+                        'Промокоды для автопродления не применяются.</label>'
+                    )
+                methods += "</fieldset>"
             cards.append(
                 f'<article><h2>{escape(plan.name)}</h2>'
                 f'<p>{plan.duration_days} дн. · {amount // 100}.{amount % 100:02d} ₽</p>'
@@ -214,6 +229,13 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
         if not allowed:
             catalog_text = ("<p>Для этого аккаунта пока нельзя создать заказ. Если нужна помощь, "
                             "откройте «Поддержку» в Telegram-боте.</p>")
+        if lava:
+            contract = billing.monthly_status(request.session["user_id"])
+            if contract is not None:
+                catalog_text += (
+                    '<p><a href="/orders/' + str(contract["order_id"]) +
+                    '">Управление автопродлением</a></p>'
+                )
         if recent:
             items = "".join(
                 f'<li><a href="/orders/{row.id}">{escape(row.plan_name)}</a></li>' for row in recent
@@ -289,7 +311,8 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
         request: Request, intent: str = Form(max_length=1024),
         promo_code: str | None = Form(default=None, max_length=32),
         email: str | None = Form(default=None, max_length=254),
-        payment_method: str | None = Form(default=None, max_length=4),
+        payment_method: str | None = Form(default=None, max_length=7),
+        monthly_consent: str | None = Form(default=None, max_length=1),
     ):
         if "user_id" not in request.session:
             return page(
@@ -315,9 +338,12 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
                 status_code=403,
             )
         if lava:
-            if payment_method not in ("CARD", "SBP"):
+            if payment_method not in ("CARD", "SBP", "MONTHLY"):
                 return page("Выберите карту или СБП", '<p><a href="/">К тарифам</a></p>',
                             status_code=422)
+            if payment_method == "MONTHLY" and (monthly_consent != "1" or promo_code):
+                return page("Подтвердите автопродление без промокода",
+                            '<p><a href="/">К тарифам</a></p>', status_code=422)
             try:
                 billing.client.validate_email(email)
             except ValueError:
@@ -333,14 +359,21 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
                     status_code=403,
                 )
         try:
-            billing.create_order(
-                order_id, request.session["user_id"], plan_id, revision,
-                f"{settings.origin}{location}", promo_code=promo_code or None,
-                admin_access=lava and request.session["user_id"] in settings.admin_ids,
-                admin_only_required=settings.admin_smoke_only,
-                lava_payment_method=payment_method if lava else None,
-            )
-        except OrderConflict:
+            admin_access = lava and request.session["user_id"] in settings.admin_ids
+            if lava and payment_method == "MONTHLY":
+                billing.create_monthly_order(
+                    order_id, request.session["user_id"], plan_id, revision,
+                    f"{settings.origin}{location}", admin_access=admin_access,
+                    admin_only_required=settings.admin_smoke_only,
+                )
+            else:
+                billing.create_order(
+                    order_id, request.session["user_id"], plan_id, revision,
+                    f"{settings.origin}{location}", promo_code=promo_code or None,
+                    admin_access=admin_access, admin_only_required=settings.admin_smoke_only,
+                    lava_payment_method=payment_method if lava else None,
+                )
+        except PaymentError:
             return page(
                 "Заказ недоступен",
                 '<p>Откройте актуальный список тарифов и выберите подписку заново. '
@@ -416,6 +449,26 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
                 f'<input type="hidden" name="token" value="{token}">'
                 '<button type="submit">Проверить оплату</button></form>'
             )
+        if lava and order["lava_monthly_offer_id"] is not None:
+            parent_id = order["lava_parent_order_id"] or order_id
+            contract = billing.monthly_status(request.session["user_id"], parent_id)
+            if contract is not None:
+                closed = contract["closed_at"] is not None
+                pending = contract["cancel_requested_at"] is not None
+                auto_status = ("Отключено" if closed else "Ожидает отключения" if pending
+                               else "Активно" if contract["last_status"] == "ACTIVE"
+                               else "Ожидает оплаты или сверки")
+                content += f'<p>Автопродление: {auto_status}</p>'
+                if not closed:
+                    token = escape(check_csrf.dumps(
+                        [request.session["nonce"], "cancel", str(parent_id)],
+                    ))
+                    content += (
+                        f'<form method="post" action="/orders/{parent_id}/cancel-monthly">'
+                        f'<input type="hidden" name="token" value="{token}">'
+                        '<button type="submit">Отключить будущие списания</button></form>'
+                        '<p>Оплаченный срок доступа сохранится.</p>'
+                    )
         content += f'<p>Номер заказа <code>{order_id}</code></p>'
         return page("Заказ", content + '<p><a href="/">К тарифам и заказам</a></p>')
 
@@ -438,6 +491,23 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
             provider.manual_check(order_id, request.session["user_id"])
         except PaymentError:
             pass
+        return RedirectResponse(f"/orders/{order_id}", status_code=303)
+
+    @app.post("/orders/{order_id}/cancel-monthly")
+    def cancel_monthly(request: Request, order_id: UUID, token: str = Form(max_length=1024)):
+        try:
+            if (not lava or "user_id" not in request.session
+                    or check_csrf.loads(token, max_age=3600)
+                    != [request.session.get("nonce"), "cancel", str(order_id)]):
+                raise ValueError
+        except (BadData, ValueError):
+            return page("Подписка недоступна", '<p><a href="/">К тарифам</a></p>',
+                        status_code=403)
+        try:
+            billing.cancel_monthly(order_id, request.session["user_id"])
+        except PaymentError:
+            return page("Подписка недоступна", '<p><a href="/">К тарифам</a></p>',
+                        status_code=404)
         return RedirectResponse(f"/orders/{order_id}", status_code=303)
 
     return app
