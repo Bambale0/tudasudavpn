@@ -43,6 +43,32 @@ orders = sa.Table(
     sa.Column("provider_id", sa.Uuid(), unique=True),
     sa.Column("provider_name", sa.String(16), nullable=False, server_default="yookassa"),
     sa.Column("lava_payment_method", sa.String(4)),
+    sa.Column("lava_monthly_offer_id", sa.Uuid()),
+    sa.Column("lava_parent_order_id", sa.ForeignKey(
+        "payment_orders.id", name="fk_payment_orders_lava_parent",
+    )),
+    sa.Column("lava_paid_seconds", sa.Integer()),
+    sa.CheckConstraint(
+        "lava_monthly_offer_id IS NULL OR "
+        "(provider_name = 'lava_top' AND lava_payment_method IS NOT NULL "
+        "AND lava_payment_method = 'CARD' "
+        "AND promo_code IS NULL AND NOT provider_test)",
+        name="ck_order_lava_monthly",
+    ),
+    sa.CheckConstraint(
+        "lava_parent_order_id IS NULL OR "
+        "(lava_monthly_offer_id IS NOT NULL AND lava_parent_order_id <> id)",
+        name="ck_order_lava_parent",
+    ),
+    sa.CheckConstraint(
+        "lava_paid_seconds IS NULL OR "
+        "(lava_monthly_offer_id IS NOT NULL AND lava_paid_seconds BETWEEN 2332800 AND 3024000)",
+        name="ck_order_lava_paid_seconds",
+    ),
+    sa.CheckConstraint(
+        "lava_monthly_offer_id IS NULL OR status <> 'paid' OR lava_paid_seconds IS NOT NULL",
+        name="ck_order_lava_paid_period",
+    ),
     sa.CheckConstraint("provider_name IN ('yookassa', 'lava_top')", name="ck_order_provider"),
     sa.CheckConstraint(
         "lava_payment_method IS NULL OR "
@@ -163,6 +189,7 @@ class Payment:
     test: bool
     refunded: int
     checkout_url: str | None = field(repr=False)
+    paid_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -274,6 +301,7 @@ class Billing:
         self, order_id: UUID, user_id: int, plan_id: int, revision: int, return_url: str,
         *, promo_code: str | None = None, admin_access: bool = False,
         admin_only_required: bool = False, lava_payment_method: str | None = None,
+        lava_monthly_offer_id: UUID | None = None,
     ):
         """Call only with a server-authenticated customer ID."""
         return_url = https_url(return_url)
@@ -281,6 +309,11 @@ class Billing:
             self.provider_name != "lava_top" or lava_payment_method not in ("CARD", "SBP")
         ):
             raise OrderConflict("Payment method unavailable")
+        if lava_monthly_offer_id is not None and (
+            self.provider_name != "lava_top" or self.test_mode or lava_payment_method != "CARD"
+            or promo_code is not None or not isinstance(lava_monthly_offer_id, UUID)
+        ):
+            raise OrderConflict("Subscription terms unavailable")
         if promo_code is not None:
             try:
                 promo_code = normalize_code(promo_code)
@@ -313,6 +346,7 @@ class Billing:
                     id=order_id, user_id=user_id, plan_id=plan_id, plan_revision=revision,
                     access_epoch=customer.access_epoch,
                     provider_name=self.provider_name, lava_payment_method=lava_payment_method,
+                    lava_monthly_offer_id=lava_monthly_offer_id,
                     provider_test=self.test_mode, provider_shop_id=self.shop_id,
                     plan_name=plan["name"], duration_days=plan["duration_days"] + bonus_days,
                     amount_kopecks=plan["price_kopecks"] - discount, return_url=return_url,
@@ -330,8 +364,9 @@ class Billing:
                 raise OrderConflict("Order belongs to another payment mode or shop")
             if (existing["user_id"], existing["plan_id"], existing["plan_revision"],
                     existing["return_url"], existing["promo_code"],
-                    existing["lava_payment_method"]) != (
+                    existing["lava_payment_method"], existing["lava_monthly_offer_id"]) != (
                 user_id, plan_id, revision, return_url, promo_code, lava_payment_method,
+                lava_monthly_offer_id,
             ):
                 raise OrderConflict("Order request ID conflict")
         return existing
@@ -373,6 +408,15 @@ class Billing:
                     or not 0 <= payment.refunded <= payment.amount
                     or (payment.refunded and (payment.status != "succeeded" or not payment.paid))):
                 raise OrderConflict("Payment does not match order")
+            monthly = row["lava_monthly_offer_id"] is not None
+            successful = payment.status == "succeeded" and payment.paid
+            if (payment.paid_seconds is not None and not monthly
+                    or monthly and successful and (
+                        type(payment.paid_seconds) is not int
+                        or not 27 * 86400 <= payment.paid_seconds <= 35 * 86400
+                        or row["lava_paid_seconds"] not in (None, payment.paid_seconds)
+                    )):
+                raise OrderConflict("Subscription period does not match order")
             if row["status"] == "canceled":
                 return
             if payment.refunded > row["refunded_kopecks"]:
@@ -398,6 +442,7 @@ class Billing:
                 else:
                     values.update(
                         status="paid", paid_at=sa.func.now(), checkout_url=None,
+                        lava_paid_seconds=payment.paid_seconds,
                         refunded_kopecks=payment.refunded,
                         next_check=datetime.now(timezone.utc) + timedelta(hours=1),
                     )

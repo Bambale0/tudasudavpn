@@ -1,7 +1,9 @@
 import asyncio
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from unittest.mock import Mock
 from uuid import uuid4
@@ -19,10 +21,20 @@ from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.customer_admin import CustomerAdmin
 from tudasudavpn.fulfillment import Fulfillment, TestNode, assignments, cycle_heartbeat, metadata
 from tudasudavpn.lava_billing import LavaBilling
+from tudasudavpn.lava_monthly import contracts
+from tudasudavpn.lava_recurring import bind_monthly_offers
 from tudasudavpn.lava_top import LavaTop
 from tudasudavpn.manual_grants import ManualGrants, grants
 from tudasudavpn.payment_registry import BillingRegistry
-from tudasudavpn.payments import Billing, Payment, YooKassa, orders, outbox
+from tudasudavpn.payments import (
+    Billing,
+    OrderConflict,
+    Payment,
+    PaymentError,
+    YooKassa,
+    orders,
+    outbox,
+)
 from tudasudavpn.referrals import awards, referrals
 from tudasudavpn.reissues import ReissueConflict, Reissues
 from tudasudavpn.trials import TrialConflict, Trials, trial_rule, trials
@@ -724,3 +736,139 @@ def test_lava_and_yookassa_share_live_ack_pipeline(stage):
     finally:
         client.http.close()
         yoo_client.http.close()
+
+def test_monthly_subscription_renewal_and_cancellation_share_live_ack_pipeline(stage):
+    offer_id, parent_id, child_id = uuid4(), uuid4(), uuid4()
+    initial_id, duplicate_id = uuid4(), uuid4()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    first_end = now + timedelta(days=31)
+    next_end = first_end + timedelta(days=28)
+    receipt = {"currency": "RUB", "amount": 1000}
+    first = {
+        "id": str(parent_id), "type": "SUBSCRIPTION_FIRST_INVOICE", "status": "NEW",
+        "datetime": now.isoformat(), "clientUtm": {"utm_content": str(initial_id)},
+        "receipt": receipt, "subscriptionDetails": {"expiredAt": first_end.isoformat()},
+    }
+    child = {
+        "id": str(child_id), "type": "SUBSCRIPTION_RENEWAL", "status": "COMPLETED",
+        "datetime": first_end.isoformat(), "parentInvoice": {"id": str(parent_id)},
+        "receipt": {"currency": "RUB", "amount": 999},
+        "subscriptionDetails": {"expiredAt": next_end.isoformat()},
+    }
+    snapshot = {
+        "id": str(parent_id), "periodicity": "MONTHLY", "status": "COMPLETED",
+        "subscriptionStatus": "ACTIVE", "expiredAt": first_end.isoformat(),
+        "receipt": receipt, "clientUtm": {"utm_content": str(initial_id)},
+        "recurrentPayments": [],
+    }
+    posts, deletes = [], []
+
+    def remote(request):
+        path = request.url.path
+        if request.method == "POST":
+            body = json.loads(request.content)
+            assert body["periodicity"] == "MONTHLY" and "amount" not in body
+            assert body["paymentMethod"] == "CARD"
+            assert body["offerId"] == str(offer_id)
+            posts.append(body["clientUtm"]["utm_content"])
+            return httpx.Response(201, json={
+                "id": str(parent_id), "status": "new",
+                "paymentUrl": "https://checkout.example.invalid",
+            })
+        if request.method == "DELETE":
+            assert request.url.params["contractId"] == str(parent_id)
+            assert request.url.params["email"] == "original@example.invalid"
+            deletes.append(path)
+            snapshot["subscriptionStatus"] = "CANCELLED"
+            raise httpx.ReadTimeout("Cancellation accepted; response lost")
+        if path == "/api/v2/products":
+            return httpx.Response(200, json={"items": [{
+                "type": "SUBSCRIPTION", "offers": [{
+                    "id": str(offer_id), "prices": [
+                        {"currency": "RUB", "periodicity": "MONTHLY", "amount": 1000},
+                    ],
+                }],
+            }]})
+        if path == f"/api/v2/invoices/{parent_id}":
+            return httpx.Response(200, json=first)
+        if path == f"/api/v2/invoices/{child_id}":
+            return httpx.Response(200, json=child)
+        assert path == f"/api/v1/subscriptions/{parent_id}"
+        return httpx.Response(200, json=snapshot)
+
+    client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
+    lava = LavaBilling(stage.engine, client, "merchant", uuid4(),
+                       email_cipher=Fernet(Fernet.generate_key()),
+                       monthly_enabled=True, monthly_admin_only=False)
+    try:
+        bind_monthly_offers(stage.engine, lava.recurring, {stage.plan_id: offer_id})
+        for order_id in (initial_id, duplicate_id):
+            lava.create_monthly_order(order_id, 456, stage.plan_id, 1,
+                                      "https://shop.example.invalid",
+                                      admin_access=False, admin_only_required=False)
+        assert lava.start_invoice(initial_id, "original@example.invalid")["status"] == "pending"
+        repeated = lava.start_invoice(initial_id, "original@example.invalid")
+        assert repeated["provider_id"] == parent_id
+        with pytest.raises(OrderConflict):
+            lava.start_invoice(duplicate_id, "duplicate@example.invalid")
+        assert posts == [str(initial_id)]
+        assert lava.order(initial_id)["status"] == "pending"
+        assert stage.subscription(456) is None
+        first["status"] = "COMPLETED"
+        assert lava.reconcile(initial_id, manual=True)["status"] == "paid"
+        assert lava.order(initial_id)["lava_paid_seconds"] == 31 * 86400
+        assert lava.run_monthly_due(20) == 1
+        assert lava.monthly_status(456)["last_status"] == "ACTIVE"
+
+        reg = stage.control.register(test_fulfillment=False)
+        stage.control.fetch(reg.node_id, reg.token)
+        worker = Fulfillment(
+            BillingRegistry((lava,)), stage.control, stage.cipher,
+            TestNode(reg.node_id, "vless://{uuid}@vpn.example.invalid:443"), test_mode=False,
+        )
+
+        def complete(order_id):
+            assert worker.process(order_id) == "waiting_ack"
+            config = stage.control.fetch(reg.node_id, reg.token)
+            stage.control.acknowledge(reg.node_id, reg.token, config.revision)
+            assert worker.process(order_id) == "complete"
+
+        complete(initial_id)
+        prior_expiry = stage.subscription(456)["expires_at"]
+        snapshot["recurrentPayments"] = [
+            {"id": str(child_id), "status": "COMPLETED", "datetime": first_end.isoformat()},
+        ]
+        snapshot["expiredAt"] = next_end.isoformat()
+        with pytest.raises(PaymentError):
+            lava.sync_monthly(initial_id)
+        with stage.engine.connect() as db:
+            assert db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 1
+        child["receipt"]["amount"] = 1000
+        # Simultaneous provider observations and duplicate receipts are idempotent.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda _: lava.sync_monthly(initial_id), range(2)))
+        with stage.engine.connect() as db:
+            renewal_id = db.scalar(sa.select(orders.c.id).where(orders.c.provider_id == child_id))
+            assert db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 2
+            assert db.scalar(sa.select(orders.c.lava_paid_seconds).where(
+                orders.c.id == renewal_id,
+            )) == 28 * 86400
+            assert db.scalar(sa.select(sa.func.count()).select_from(contracts)) == 1
+        complete(renewal_id)
+        assert stage.subscription(456)["expires_at"] == prior_expiry + timedelta(days=28)
+        with pytest.raises(OrderConflict):
+            lava.cancel_monthly(initial_id, 123)
+        original_expiry = stage.subscription(456)["expires_at"]
+        with stage.engine.begin() as db:
+            lava._save_email(db, 456, "new@example.invalid")
+        # New sales can be closed while cancellation and renewals keep working.
+        lava.monthly_enabled = False
+        result = lava.cancel_monthly(initial_id, 456)
+        assert result["cancel_requested_at"] is not None and result["closed_at"] is None
+        lava.sync_monthly(initial_id)
+        assert lava.monthly_status(456)["closed_at"] is not None
+        lava.cancel_monthly(initial_id, 456)
+        assert len(deletes) == 1 and posts == [str(initial_id)]
+        assert stage.subscription(456)["expires_at"] == original_expiry
+    finally:
+        client.http.close()

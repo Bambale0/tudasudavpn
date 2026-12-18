@@ -1860,3 +1860,51 @@ def test_admin_payment_tariff_card_requires_admin_and_live_lava():
             assert alert.show_alert and "временно недоступна" in alert.text
 
     asyncio.run(scenario())
+
+
+def test_monthly_bot_requires_explicit_selection_and_owned_cancellation():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        lava = Mock(spec=LavaBilling)
+        lava.monthly_enabled = True
+        lava.monthly_option.return_value = Mock(amount_kopecks=100000)
+        lava.saved_email.return_value = None
+        order_id, offer_id = uuid4(), uuid4()
+        draft = {"id": order_id, "user_id": USER, "status": "creating",
+                 "plan_name": "Базовая", "amount_kopecks": 100000,
+                 "lava_monthly_offer_id": offer_id, "lava_payment_method": "CARD"}
+        lava.create_monthly_order.return_value = draft
+        contract = {
+            "order_id": order_id, "last_status": "ACTIVE", "closed_at": None,
+            "cancel_requested_at": None, "order_status": "paid",
+            "plan_name": "Базовая", "amount_kopecks": 100000,
+        }
+        lava.monthly_status.side_effect = (
+            lambda user, *args: contract if user == USER else None
+        )
+        lava.cancel_monthly.return_value = dict(contract, closed_at=datetime.now(timezone.utc))
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(bot, store, payment_test=False, lava_billing=lava)
+            _, chooser = await client.send("vpn:lava_pay:6:2", message_id=10)
+            buttons = {b.callback_data for row in chooser.reply_markup.inline_keyboard for b in row}
+            assert {"vpn:lava_m:c:6:2:a", "vpn:lava_m:s:6:2:a", "vpn:lava_m:r:6:2:a"} <= buttons
+            _, consent = await client.send("vpn:lava_m:r:6:2:a")
+            assert "каждый месяц" in consent.text
+            assert "Согласен" in consent.reply_markup.inline_keyboard[0][0].text
+            lava.create_monthly_order.assert_not_called()
+            lava.start_invoice.assert_not_called()
+            _, _, prompt = await client.send("vpn:lava_m:a:6:2:a")
+            assert "Автопродление" in prompt.text
+            lava.create_monthly_order.assert_called_once()
+            lava.start_invoice.assert_not_called()
+            denied, = await client.send(f"vpn:lava_cancel:{order_id.hex}", user=SECOND_USER)
+            assert denied.show_alert
+            lava.cancel_monthly.assert_not_called()
+            _, confirm = await client.send(f"vpn:lava_cancel:{order_id.hex}")
+            assert "Оплаченный" in confirm.text
+            lava.cancel_monthly.assert_not_called()
+            _, response = await client.send(f"vpn:lava_cancel_do:{order_id.hex}")
+            assert "Автопродление отключено" in response.text
+            lava.cancel_monthly.assert_called_once_with(order_id, USER)
+
+    asyncio.run(scenario())

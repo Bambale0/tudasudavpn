@@ -97,6 +97,8 @@ def lava_from_env(engine=None):
         return LavaBilling(
             engine, LavaTop(os.environ["LAVA_API_KEY"]), merchant, offer,
             email_cipher=email_cipher,
+            monthly_enabled=os.environ.get("LAVA_RECURRING_ENABLED") == "1",
+            monthly_admin_only=os.environ.get("LAVA_RECURRING_ADMIN_ONLY", "1") != "0",
         )
     except Exception:
         if own_engine:

@@ -1,5 +1,6 @@
 import asyncio
 import os
+from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -221,6 +222,7 @@ def build_router(
     live_billing: Billing | None = None,
     lava_billing: LavaBilling | None = None,
     lava_admin_only: bool = False,
+    lava_checkout_enabled: bool = True,
 ) -> Router:
     router = Router()
     payment_billing = (test_billing if payment_test else live_billing) if (
@@ -1094,7 +1096,11 @@ def build_router(
         if order["status"] == "paid":
             await message.answer(
                 "Lava.top подтвердила оплату. Доступ появится в разделе «Моя подписка».",
-                reply_markup=keyboard(("Моя подписка", "subscription")),
+                reply_markup=keyboard(
+                    ("Моя подписка", "subscription"),
+                    *((("Автопродление", "lava_monthly"),)
+                      if order.get("lava_monthly_offer_id") is not None else ()),
+                ),
             )
             return
         if order["status"] == "canceled":
@@ -1109,6 +1115,10 @@ def build_router(
         buttons.append([InlineKeyboardButton(
             text="Проверить оплату", callback_data=f"vpn:lava_check:{order['id'].hex}",
         )])
+        if order.get("lava_monthly_offer_id") is not None:
+            buttons.append([InlineKeyboardButton(
+                text="Автопродление", callback_data="vpn:lava_monthly",
+            )])
         if order["status"] == "pending":
             status = "Автопроверка каждые 15 секунд в течение 5 минут."
         else:
@@ -1128,7 +1138,7 @@ def build_router(
         if not isinstance(message, Message) or not is_private(message, user_id):
             await callback.answer("Доступ запрещён.", show_alert=True)
             return
-        if lava_billing is None or (lava_admin_only and not can_admin(
+        if lava_billing is None or not lava_checkout_enabled or (lava_admin_only and not can_admin(
             user_id, message.chat.type, settings.admin_ids,
         )):
             await callback.answer("Оплата временно недоступна. Попробуйте позже.", show_alert=True)
@@ -1141,17 +1151,23 @@ def build_router(
             return
         await callback.answer()
         suffix = f"{plan_id:x}:{revision:x}:{origin:x}"
-        await answer_menu(
-            message, "Выберите способ оплаты",
-            keyboard(
-                ("💳 Банковская карта", f"lava_m:c:{suffix}"),
-                ("СБП", f"lava_m:s:{suffix}"),
-                ("К тарифам", "catalog:0"),
-            ),
-        )
+        choices = [
+            ("💳 Банковская карта", f"lava_m:c:{suffix}"),
+            ("СБП", f"lava_m:s:{suffix}"),
+        ]
+        if getattr(lava_billing, "monthly_enabled", False) is True:
+            offer = await asyncio.to_thread(
+                lava_billing.monthly_option, plan_id, revision,
+                admin_access=can_admin(user_id, message.chat.type, settings.admin_ids),
+            )
+            if offer is not None:
+                choices.append((f"Автопродление · {rub_text(offer.amount_kopecks)} ₽/мес.",
+                                f"lava_m:r:{suffix}"))
+        choices.append(("К тарифам", "catalog:0"))
+        await answer_menu(message, "Выберите способ оплаты", keyboard(*choices))
 
     @router.callback_query(F.data.regexp(
-        r"\Avpn:lava_m:[cs]:[0-9a-f]{1,16}:[0-9a-f]{1,16}:[0-9a-f]{1,8}\Z",
+        r"\Avpn:lava_m:[csra]:[0-9a-f]{1,16}:[0-9a-f]{1,16}:[0-9a-f]{1,8}\Z",
     ))
     async def lava_payment_method(callback: CallbackQuery) -> None:
         message, user_id = callback.message, callback.from_user.id
@@ -1163,7 +1179,31 @@ def build_router(
         if not (0 < plan_id < 2**63 and 0 < revision < 2**63 and 0 < origin < 2**32):
             await callback.answer("Тариф недоступен.", show_alert=True)
             return
-        method = "CARD" if route == "c" else "SBP"
+        admin_access = can_admin(user_id, message.chat.type, settings.admin_ids)
+        if route in ("r", "a"):
+            offer = await asyncio.to_thread(
+                lava_billing.monthly_option, plan_id, revision, admin_access=admin_access,
+            )
+            if offer is None or getattr(lava_billing, "monthly_enabled", False) is not True:
+                await callback.answer("Автопродление недоступно.", show_alert=True)
+                return
+            if route == "r":
+                await callback.answer()
+                await answer_menu(
+                    message,
+                    f"Автопродление картой\n\n{rub_text(offer.amount_kopecks)} ₽ каждый месяц. "
+                    "Первое списание — после подтверждения в Lava.top. Далее Lava будет "
+                    "списывать эту сумму ежемесячно до отмены. "
+                    "Отключить автопродление можно в разделе «Моя подписка». "
+                    "Уже оплаченный доступ сохраняется.",
+                    keyboard(
+                        ("Согласен, оформить автопродление",
+                         f"lava_m:a:{raw_plan}:{raw_revision}:{raw_origin}"),
+                        ("К тарифам", "catalog:0"),
+                    ),
+                )
+                return
+        method = "SBP" if route == "s" else "CARD"
         await callback.answer()
         bot_user = await callback.bot.get_me()
         if not bot_user.username:
@@ -1176,11 +1216,13 @@ def build_router(
         )
         try:
             await store.register(user_id)
+            creator = (lava_billing.create_monthly_order if route == "a"
+                       else lava_billing.create_order)
+            kwargs = {} if route == "a" else {"lava_payment_method": method}
             order = await asyncio.to_thread(
-                lava_billing.create_order, order_id, user_id, plan_id, revision,
+                creator, order_id, user_id, plan_id, revision,
                 f"https://t.me/{bot_user.username}",
-                admin_access=can_admin(user_id, message.chat.type, settings.admin_ids),
-                admin_only_required=lava_admin_only, lava_payment_method=method,
+                admin_access=admin_access, admin_only_required=lava_admin_only, **kwargs,
             )
         except PaymentError:
             await message.answer(
@@ -1211,6 +1253,8 @@ def build_router(
         await prompt_lava_email(message, order_id, order)
 
     def lava_method_label(order) -> str:
+        if order.get("lava_monthly_offer_id") is not None:
+            return f"Автопродление картой · {rub_text(order['amount_kopecks'])} ₽/мес."
         return "СБП" if order.get("lava_payment_method") == "SBP" else "Банковская карта"
 
     async def prompt_lava_email(message: Message, order_id: UUID, order) -> None:
@@ -1224,7 +1268,7 @@ def build_router(
         )
 
     def lava_actor_allowed(message: Message, user_id: int) -> bool:
-        return (lava_billing is not None and is_private(message, user_id)
+        return (lava_billing is not None and lava_checkout_enabled and is_private(message, user_id)
                 and (not lava_admin_only or can_admin(
                     user_id, message.chat.type, settings.admin_ids,
                 )))
@@ -1339,6 +1383,84 @@ def build_router(
             await message.answer("Сверка пока недоступна. Повторите позднее.")
             return
         await show_lava_order(message, order)
+
+    async def show_monthly_contract(message: Message, user_id: int) -> None:
+        row = await asyncio.to_thread(lava_billing.monthly_status, user_id)
+        if not isinstance(row, Mapping):
+            await answer_menu(message, "Автопродление не оформлено.",
+                              keyboard(("Тарифы", "catalog:0"), HOME))
+            return
+        closed = row["closed_at"] is not None
+        pending = row["cancel_requested_at"] is not None
+        status = ("Отключено" if closed else "Ожидает подтверждения отключения" if pending
+                  else "Активно" if row["last_status"] == "ACTIVE"
+                  else "Ожидает первой оплаты или сверки")
+        buttons = []
+        if not closed:
+            buttons.append(("Отключить автопродление", f"lava_cancel:{row['order_id'].hex}"))
+            if row["order_status"] in ("creating", "pending", "review"):
+                buttons.append(("Проверить оплату", f"lava_check:{row['order_id'].hex}"))
+        buttons.extend([("Моя подписка", "subscription"), HOME])
+        await answer_menu(
+            message,
+            f"Автопродление\n\n{row['plan_name']} · {rub_text(row['amount_kopecks'])} ₽/мес.\n"
+            f"Статус: {status}\n"
+            "Отключение не сокращает уже оплаченный срок доступа.",
+            keyboard(*buttons),
+        )
+
+    @router.callback_query(F.data == "vpn:lava_monthly")
+    async def lava_monthly_manage(callback: CallbackQuery) -> None:
+        message, user_id = callback.message, callback.from_user.id
+        if (lava_billing is None or not isinstance(message, Message)
+                or not is_private(message, user_id)):
+            await callback.answer("Доступ запрещён.", show_alert=True)
+            return
+        await callback.answer()
+        await show_monthly_contract(message, user_id)
+
+    @router.callback_query(F.data.regexp(r"\Avpn:lava_cancel:[0-9a-f]{32}\Z"))
+    async def lava_cancel_confirm(callback: CallbackQuery) -> None:
+        message, user_id = callback.message, callback.from_user.id
+        if (lava_billing is None or not isinstance(message, Message)
+                or not is_private(message, user_id)):
+            await callback.answer("Доступ запрещён.", show_alert=True)
+            return
+        order_id = UUID(hex=callback.data.rsplit(":", 1)[1])
+        row = await asyncio.to_thread(lava_billing.monthly_status, user_id, order_id)
+        if row is None or row["closed_at"] is not None:
+            await callback.answer("Подписка недоступна или отключена.", show_alert=True)
+            return
+        await callback.answer()
+        await answer_menu(
+            message,
+            "Отключить будущие автоматические списания? "
+            "Оплаченный VPN-доступ останется до конца срока.",
+            keyboard(("Да, отключить", f"lava_cancel_do:{order_id.hex}"),
+                     ("Назад", "lava_monthly")),
+        )
+
+    @router.callback_query(F.data.regexp(r"\Avpn:lava_cancel_do:[0-9a-f]{32}\Z"))
+    async def lava_cancel_do(callback: CallbackQuery) -> None:
+        message, user_id = callback.message, callback.from_user.id
+        if (lava_billing is None or not isinstance(message, Message)
+                or not is_private(message, user_id)):
+            await callback.answer("Доступ запрещён.", show_alert=True)
+            return
+        await callback.answer("Запрашиваем отключение…")
+        try:
+            row = await asyncio.to_thread(
+                lava_billing.cancel_monthly, UUID(hex=callback.data.rsplit(":", 1)[1]), user_id,
+            )
+        except PaymentError:
+            await message.answer("Подписка недоступна. Обратитесь в поддержку.")
+            return
+        await message.answer(
+            "Автопродление отключено." if row["closed_at"] is not None
+            else "Запрос сохранён. Ожидаем подтверждения Lava; проверьте статус позже.",
+            reply_markup=keyboard(("Автопродление", "lava_monthly"),
+                                  ("Моя подписка", "subscription")),
+        )
 
     @router.message(F.text, ~F.text.startswith("/"), F.reply_to_message)
     async def guided_input(message: Message):
@@ -1783,7 +1905,7 @@ def build_router(
                 for plan in plans[:PAGE_SIZE]
             )
         if not admin and payment_billing is None and lines:
-            if lava_billing is not None:
+            if lava_billing is not None and lava_checkout_enabled:
                 if not lava_admin_only:
                     guide = "Выберите тариф. Для оформления оплаты потребуется email."
                 elif control_access:
@@ -1952,6 +2074,10 @@ def build_router(
 
     async def show_subscription(message: Message, user_id: int) -> None:
         subscription = await store.subscription(user_id)
+        monthly = (await asyncio.to_thread(lava_billing.monthly_status, user_id)
+                   if lava_billing is not None else None)
+        monthly_button = ([("Автопродление", "lava_monthly")]
+                          if isinstance(monthly, Mapping) else [])
         pending = await pending_fulfillment(store.engine, user_id)
         manual_pending = await ManualGrants(store.engine).pending(user_id)
         notice = "\nОплата подтверждена. Готовим ваш VPN-доступ." if pending else ""
@@ -1968,6 +2094,7 @@ def build_router(
             )
             await answer_menu(message, text, keyboard_rows(
                 (("Посмотреть тарифы", "catalog:0"),),
+                *paired_rows(*monthly_button),
                 (HOME, ("Поддержка", "support")), primary="catalog:0",
             ))
             return
@@ -1999,6 +2126,7 @@ def build_router(
                 notice += "\nНовый ключ ждёт подтверждения VPN-сервера."
             elif revision is not None:
                 buttons.insert(-1, ("Перевыпустить ключ", f"key_reissue:{revision}"))
+        buttons[-1:-1] = monthly_button
         main_action = buttons[0]
         await answer_menu(
             message,
@@ -2848,8 +2976,8 @@ async def main() -> None:
                 and os.environ.get(f"YOOKASSA_{mode}_ENABLED") == "1"):
             payment_billing = billing_from_env()
         lava_admin_only = os.environ.get("BOT_LAVA_ADMIN_SMOKE") == "1"
-        if (selected_provider == "lava_top" and not payment_test
-                and (os.environ.get("BOT_LAVA_LIVE") == "1" or lava_admin_only)):
+        lava_checkout_enabled = os.environ.get("BOT_LAVA_LIVE") == "1" or lava_admin_only
+        if selected_provider == "lava_top" and not payment_test:
             lava_billing = lava_from_env()
         dispatcher = Dispatcher()
         control_key = os.environ.get("CONTROL_ENCRYPTION_KEY", "").strip()
@@ -2868,7 +2996,8 @@ async def main() -> None:
                          test_billing=payment_billing if payment_test else None,
                          live_billing=payment_billing if not payment_test else None,
                          payment_test=payment_test, lava_billing=lava_billing,
-                         lava_admin_only=lava_admin_only),
+                         lava_admin_only=lava_admin_only,
+                         lava_checkout_enabled=lava_checkout_enabled),
         )
         async with Bot(token=settings.bot_token) as bot:
             await dispatcher.start_polling(
