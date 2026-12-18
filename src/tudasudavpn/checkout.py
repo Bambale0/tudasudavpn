@@ -172,6 +172,12 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
             recent = db.execute(sa.select(orders.c.id, orders.c.plan_name).where(
                 orders.c.user_id == request.session["user_id"], lookup.scope(),
             ).order_by(orders.c.created_at.desc(), orders.c.id.desc()).limit(5)).all()
+        saved_email = ""
+        if lava and allowed and available:
+            try:
+                saved_email = billing.saved_email(request.session["user_id"]) or ""
+            except PaymentError:
+                pass
         cards = []
         for plan in available if allowed else ():
             intent = intents.dumps([
@@ -181,7 +187,9 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
             amount = plan.price_kopecks
             email_field = (
                 '<label>Email для оплаты <input name="email" type="email" '
-                'maxlength="254" required autocomplete="email"></label><br>' if lava else ""
+                f'maxlength="254" required autocomplete="email" value="{escape(saved_email)}">'
+                '</label><br><small>Email сохранится для следующих покупок.</small><br>'
+                if lava else ""
             )
             cards.append(
                 f'<article><h2>{escape(plan.name)}</h2>'

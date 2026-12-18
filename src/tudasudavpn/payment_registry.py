@@ -5,6 +5,7 @@ import os
 from uuid import UUID
 
 import sqlalchemy as sa
+from cryptography.fernet import Fernet
 
 from tudasudavpn.lava_billing import LavaBilling
 from tudasudavpn.lava_top import LavaTop
@@ -89,7 +90,14 @@ def lava_from_env(engine=None):
     try:
         merchant = os.environ["LAVA_MERCHANT_ID"]
         offer = UUID(os.environ["LAVA_OFFER_ID"])
-        return LavaBilling(engine, LavaTop(os.environ["LAVA_API_KEY"]), merchant, offer)
+        email_key = os.environ.get("LAVA_EMAIL_ENCRYPTION_KEY", "").strip()
+        email_cipher = Fernet(email_key) if email_key else None
+        if email_cipher is None:
+            log.warning("Lava buyer email storage is disabled")
+        return LavaBilling(
+            engine, LavaTop(os.environ["LAVA_API_KEY"]), merchant, offer,
+            email_cipher=email_cipher,
+        )
     except Exception:
         if own_engine:
             engine.dispose()
