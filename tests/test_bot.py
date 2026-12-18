@@ -419,16 +419,6 @@ def test_private_menu_with_postgres(database_url):
                 _, second = await client.send("vpn:catalog:1")
                 assert "Тариф 8" in second.text and "Тариф 9" not in second.text
                 assert "Тариф 10" not in second.text
-                async with isolated.begin() as connection:
-                    await connection.execute(plans.insert().values(
-                        name="Контрольная оплата", price_stars=1, duration_days=1,
-                        price_kopecks=10000, published=True, admin_only=True,
-                    ))
-                _, public = await client.send("vpn:catalog:1")
-                assert "Контрольная оплата" not in public.text
-                _, admin_catalog = await client.send("vpn:catalog:1", user=ADMIN)
-                assert "Контрольная оплата" in admin_catalog.text
-                assert "100.00 ₽" in admin_catalog.text
                 _, support = await client.send("vpn:support")
                 assert "@test_support" in support.text and "Мои обращения" in support.text
                 _, instructions = await client.send("vpn:instructions")
@@ -568,6 +558,17 @@ def test_private_menu_with_postgres(database_url):
                     assert [b.callback_data for row in inactive_actions for b in row] == [
                         "vpn:catalog:0", "vpn:support", "vpn:home",
                     ]
+
+                async with isolated.begin() as connection:
+                    await connection.execute(plans.insert().values(
+                        name="Контрольная оплата", price_stars=1, duration_days=1,
+                        price_kopecks=10000, published=True, admin_only=True,
+                    ))
+                _, public = await client.send("vpn:catalog:1")
+                assert "Контрольная оплата" not in public.text
+                _, admin_catalog = await client.send("vpn:catalog:1", user=ADMIN)
+                assert "Контрольная оплата" in admin_catalog.text
+                assert "100.00 ₽" in admin_catalog.text
         finally:
             try:
                 async with engine.begin() as connection:
