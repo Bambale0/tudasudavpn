@@ -49,6 +49,10 @@ def receipt_amount(raw) -> int:
     return int(minor)
 
 
+# Documented RUB routes; do not silently fall back to another payment method.
+RUB_PAYMENT_PROVIDERS = {"CARD": "SMART_GLOCAL", "SBP": "PAY2ME"}
+
+
 class LavaTop:
     """One-time RUB invoices, using the documented v3 POST and v2 GET APIs.
 
@@ -74,9 +78,11 @@ class LavaTop:
 
     def create_invoice(
         self, *, order_id: UUID, offer_id: UUID, email: str,
-        amount_kopecks: int, return_url: str,
+        amount_kopecks: int, return_url: str, payment_method: str = "CARD",
     ) -> CreatedInvoice:
         self.validate_email(email)
+        if payment_method not in RUB_PAYMENT_PROVIDERS:
+            raise ValueError("Invalid payment method")
         if type(amount_kopecks) is not int or not 0 < amount_kopecks < 2**63:
             raise ValueError("Invalid checkout terms")
         if len(return_url) > 512:
@@ -85,6 +91,8 @@ class LavaTop:
         body = {
             "email": email, "offerId": str(offer_id), "currency": "RUB",
             "periodicity": "ONE_TIME", "buyerLanguage": "RU",
+            "paymentProvider": RUB_PAYMENT_PROVIDERS[payment_method],
+            "paymentMethod": payment_method,
             "clientUtm": {"utm_content": str(order_id)},
             "successful_return_url": return_url,
             "failure_return_url": return_url,

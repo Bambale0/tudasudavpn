@@ -1115,7 +1115,8 @@ def build_router(
             status = ("Заказ требует сверки. Если вы оплатили, нажмите «Проверить оплату». "
                       "Повторный счёт не создаётся.")
         await message.answer(
-            f"{order['plan_name']} · {rub_text(order['amount_kopecks'])} ₽\n\n{status}",
+            f"{order['plan_name']} · {rub_text(order['amount_kopecks'])} ₽\n"
+            f"Способ оплаты: {lava_method_label(order)}\n\n{status}",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), protect_content=True,
         )
 
@@ -1132,18 +1133,46 @@ def build_router(
         )):
             await callback.answer("Оплата временно недоступна. Попробуйте позже.", show_alert=True)
             return
+        _, _, raw_plan, raw_revision = callback.data.split(":")
+        plan_id, revision = int(raw_plan, 16), int(raw_revision, 16)
+        origin = message.message_id
+        if not (0 < plan_id < 2**63 and 0 < revision < 2**63 and 0 < origin < 2**32):
+            await callback.answer("Тариф недоступен.", show_alert=True)
+            return
+        await callback.answer()
+        suffix = f"{plan_id:x}:{revision:x}:{origin:x}"
+        await answer_menu(
+            message, "Выберите способ оплаты",
+            keyboard(
+                ("💳 Банковская карта", f"lava_m:c:{suffix}"),
+                ("СБП", f"lava_m:s:{suffix}"),
+                ("К тарифам", "catalog:0"),
+            ),
+        )
+
+    @router.callback_query(F.data.regexp(
+        r"\Avpn:lava_m:[cs]:[0-9a-f]{1,16}:[0-9a-f]{1,16}:[0-9a-f]{1,8}\Z",
+    ))
+    async def lava_payment_method(callback: CallbackQuery) -> None:
+        message, user_id = callback.message, callback.from_user.id
+        if not isinstance(message, Message) or not lava_actor_allowed(message, user_id):
+            await callback.answer("Оплата недоступна.", show_alert=True)
+            return
+        _, _, route, raw_plan, raw_revision, raw_origin = callback.data.split(":")
+        plan_id, revision, origin = int(raw_plan, 16), int(raw_revision, 16), int(raw_origin, 16)
+        if not (0 < plan_id < 2**63 and 0 < revision < 2**63 and 0 < origin < 2**32):
+            await callback.answer("Тариф недоступен.", show_alert=True)
+            return
+        method = "CARD" if route == "c" else "SBP"
         await callback.answer()
         bot_user = await callback.bot.get_me()
         if not bot_user.username:
             return
-        _, _, raw_plan, raw_revision = callback.data.split(":")
-        plan_id, revision = int(raw_plan, 16), int(raw_revision, 16)
-        if not 0 < plan_id < 2**63 or not 0 < revision < 2**63:
-            return
+        # Both routes share one immutable intent, including repeated catalog clicks.
         order_id = uuid5(
             NAMESPACE_URL,
-            f"tudasudavpn:lava:live:{bot_user.id}:{user_id}:"
-            f"{message.message_id}:{plan_id}:{revision}",
+            f"tudasudavpn:lava:live:choice:{bot_user.id}:{user_id}:"
+            f"{origin}:{plan_id}:{revision}",
         )
         try:
             await store.register(user_id)
@@ -1151,10 +1180,12 @@ def build_router(
                 lava_billing.create_order, order_id, user_id, plan_id, revision,
                 f"https://t.me/{bot_user.username}",
                 admin_access=can_admin(user_id, message.chat.type, settings.admin_ids),
-                admin_only_required=lava_admin_only,
+                admin_only_required=lava_admin_only, lava_payment_method=method,
             )
         except PaymentError:
-            await message.answer("Заказ недоступен. Откройте актуальный список тарифов.")
+            await message.answer(
+                "Заказ недоступен или способ оплаты уже выбран. Откройте тарифы заново.",
+            )
             return
         if order["status"] != "creating":
             await show_lava_order(message, order)
@@ -1167,6 +1198,7 @@ def build_router(
             local, domain = saved.rsplit("@", 1)
             await message.answer(
                 f"{order['plan_name']} · {rub_text(order['amount_kopecks'])} ₽\n\n"
+                f"Способ оплаты: {lava_method_label(order)}\n"
                 f"Сохранённый email: {local[0]}***@{domain}",
                 protect_content=True,
                 reply_markup=keyboard(
@@ -1178,10 +1210,14 @@ def build_router(
             return
         await prompt_lava_email(message, order_id, order)
 
+    def lava_method_label(order) -> str:
+        return "СБП" if order.get("lava_payment_method") == "SBP" else "Банковская карта"
+
     async def prompt_lava_email(message: Message, order_id: UUID, order) -> None:
         await message.answer(
             f"Оплата Lava.top · {order_id.hex}\n"
-            f"{order['plan_name']} · {rub_text(order['amount_kopecks'])} ₽\n\n"
+            f"{order['plan_name']} · {rub_text(order['amount_kopecks'])} ₽\n"
+            f"Способ оплаты: {lava_method_label(order)}\n\n"
             "Отправьте свой email для оформления оплаты и следующих покупок. "
             "Если открыли несколько заказов, ответьте на нужное сообщение.",
             reply_markup=ForceReply(input_field_placeholder="Ваш email"),

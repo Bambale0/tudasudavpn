@@ -1621,14 +1621,17 @@ def test_lava_checkout_private_email_and_owned_manual_check():
         orders_by_id = {}
 
         def create(order_id, user, plan, revision, return_url, *,
-                   admin_access, admin_only_required):
+                   admin_access, admin_only_required, lava_payment_method):
             assert not admin_access and not admin_only_required
             assert (plan, revision) == (6, 2)
+            if (order_id in orders_by_id
+                    and orders_by_id[order_id]["lava_payment_method"] != lava_payment_method):
+                raise PaymentError("Payment method already selected")
             assert return_url == "https://t.me/synthetic_bot"
             return orders_by_id.setdefault(order_id, {
                 "id": order_id, "user_id": user, "status": "creating",
                 "plan_name": "Базовая", "amount_kopecks": 100_000,
-                "checkout_url": None,
+                "checkout_url": None, "lava_payment_method": lava_payment_method,
             })
 
         def start(order_id, email, *, admin_access, admin_only_required):
@@ -1662,9 +1665,20 @@ def test_lava_checkout_private_email_and_owned_manual_check():
             denied, = await client.send("vpn:lava_pay:6:2", chat_type="group", chat_id=-1)
             assert denied.show_alert
             lava.create_order.assert_not_called()
-            _, _, prompt = await client.send("vpn:lava_pay:6:2", message_id=10)
+            _, chooser = await client.send("vpn:lava_pay:6:2", message_id=10)
+            buttons = {b.callback_data for row in chooser.reply_markup.inline_keyboard for b in row}
+            card, sbp = "vpn:lava_m:c:6:2:a", "vpn:lava_m:s:6:2:a"
+            assert {card, sbp} <= buttons
+            lava.create_order.assert_not_called()
+            _, _, prompt = await client.send(sbp, message_id=11)
             assert isinstance(prompt.reply_markup, ForceReply)
+            assert "СБП" in prompt.text
             order_id = next(iter(orders_by_id))
+            assert lava.create_order.call_args.kwargs["lava_payment_method"] == "SBP"
+            responses = await client.send(card, message_id=12)
+            assert "способ оплаты уже выбран" in responses[-1].text
+            assert lava.create_order.call_args.args[0] == order_id
+            assert len(orders_by_id) == 1
             await client.send(
                 "buyer@example.invalid", user=SECOND_USER,
                 reply_to=client.prompt_id, reply_text=prompt.text,
@@ -1701,7 +1715,10 @@ def test_saved_lava_email_reuses_owned_order_and_allows_edit():
         async with Bot("12345:synthetic") as bot:
             client = telegram(bot, store, payment_test=False, lava_billing=lava,
                               lava_admin_only=True)
-            _, _, prompt = await client.send("vpn:lava_pay:6:2", user=ADMIN)
+            _, chooser = await client.send("vpn:lava_pay:6:2", user=ADMIN)
+            assert chooser.reply_markup
+            _, _, prompt = await client.send("vpn:lava_m:c:6:2:1", user=ADMIN)
+            assert lava.create_order.call_args.kwargs["lava_payment_method"] == "CARD"
             assert "buyer@example.invalid" not in prompt.text
             assert "b***@example.invalid" in prompt.text
             assert lava.start_invoice.call_count == 0
@@ -1787,7 +1804,9 @@ def test_admin_payment_tariff_card_requires_admin_and_live_lava():
         lava = Mock(spec=LavaBilling)
         lava.saved_email.return_value = None
 
-        def create(_id, _user, _plan, _revision, _url, *, admin_access, admin_only_required):
+        def create(_id, _user, _plan, _revision, _url, *, admin_access,
+                   admin_only_required, lava_payment_method):
+            assert lava_payment_method == "SBP"
             assert admin_only_required
             if not admin_access:
                 raise PaymentError("Tariff unavailable")
@@ -1824,7 +1843,12 @@ def test_admin_payment_tariff_card_requires_admin_and_live_lava():
             denied, = await client.send("vpn:lava_pay:6:2", user=USER)
             assert denied.show_alert
             lava.create_order.assert_not_called()
-            responses = await client.send("vpn:lava_pay:6:2", user=ADMIN)
+            _, chooser = await client.send("vpn:lava_pay:6:2", user=ADMIN)
+            assert chooser.reply_markup
+            denied, = await client.send("vpn:lava_m:s:6:2:1", user=USER)
+            assert denied.show_alert
+            lava.create_order.assert_not_called()
+            responses = await client.send("vpn:lava_m:s:6:2:1", user=ADMIN)
             assert isinstance(responses[-1].reply_markup, ForceReply)
             assert lava.create_order.call_args.kwargs["admin_access"] is True
             client = telegram(bot, store, payment_test=False)
