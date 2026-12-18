@@ -206,7 +206,8 @@ class MonthlyBillingMixin:
             values["last_status"] = snapshot.subscription_status
         if snapshot.expires_at is not None:
             values["provider_expires_at"] = snapshot.expires_at
-        if snapshot.subscription_status in ("CANCELLED", "FAILED") or snapshot.status == "FAILED":
+        if (snapshot.subscription_status in ("CANCELLED", "FAILED")
+                or snapshot.subscription_status is None and snapshot.status == "FAILED"):
             values["closed_at"] = sa.func.coalesce(contracts.c.closed_at, sa.func.now())
             values["last_status"] = snapshot.subscription_status or "FAILED"
         if values:
@@ -232,11 +233,19 @@ class MonthlyBillingMixin:
                 and snapshot.status in ("COMPLETED", "FAILED")):
             self.apply(self.get_monthly_payment(parent))
             parent = self.order(order_id)
+        inconsistent = parent["status"] == "canceled" and (
+            snapshot.status == "COMPLETED" or snapshot.subscription_status == "ACTIVE"
+        )
+        if inconsistent:
+            # Never silently reopen a terminal ledger order. Stop future
+            # charges and surface the contradictory provider state for review.
+            log.error("Canceled monthly order reported as active/paid: %s", order_id)
         with self.engine.begin() as db:
             customer = db.execute(sa.select(users.c.blocked, users.c.access_epoch).where(
                 users.c.id == parent["user_id"],
             )).one()
-            if customer.blocked or customer.access_epoch != parent["access_epoch"]:
+            if (inconsistent or customer.blocked
+                    or customer.access_epoch != parent["access_epoch"]):
                 db.execute(contracts.update().where(
                     contracts.c.order_id == order_id, contracts.c.closed_at.is_(None),
                 ).values(cancel_requested_at=sa.func.coalesce(

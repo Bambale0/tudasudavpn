@@ -962,3 +962,64 @@ def test_monthly_web_checkout_explicit_consent_and_csrf_cancellation(setup):
         assert "Отключено" in customer.get(f"/orders/{parent_order}").text
     finally:
         lava_client.http.close()
+
+
+def test_monthly_ambiguous_initial_invoice_recovers_without_second_post(setup):
+    legacy, _, _, plan_id = setup
+    offer_id, parent_id, order_id, other_id = uuid4(), uuid4(), uuid4(), uuid4()
+    now = datetime.now(timezone.utc)
+    posts = []
+
+    def remote(request):
+        if request.method == "POST":
+            posts.append(request.method)
+            raise httpx.ReadTimeout("Accepted but response lost")
+        path = request.url.path
+        if path == "/api/v2/products":
+            return httpx.Response(200, json={"items": [{
+                "type": "SUBSCRIPTION", "offers": [{
+                    "id": str(offer_id), "prices": [
+                        {"currency": "RUB", "periodicity": "MONTHLY", "amount": 990},
+                    ],
+                }],
+            }]})
+        if path == "/api/v2/invoices":
+            assert request.url.params["invoiceTypes"] == "SUBSCRIPTION_FIRST_INVOICE"
+            return httpx.Response(200, json={
+                "page": 1, "size": 50, "total": 1,
+                "items": [{
+                    "id": str(parent_id), "type": "SUBSCRIPTION_FIRST_INVOICE",
+                    "clientUtm": {"utm_content": str(order_id)},
+                }],
+            })
+        assert path == f"/api/v2/invoices/{parent_id}"
+        return httpx.Response(200, json={
+            "id": str(parent_id), "type": "SUBSCRIPTION_FIRST_INVOICE",
+            "status": "COMPLETED", "datetime": now.isoformat(),
+            "clientUtm": {"utm_content": str(order_id)},
+            "receipt": {"currency": "RUB", "amount": 990},
+            "subscriptionDetails": {"expiredAt": (now + timedelta(days=31)).isoformat()},
+        })
+
+    client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
+    lava = LavaBilling(legacy.engine, client, "merchant", uuid4(),
+                       email_cipher=Fernet(Fernet.generate_key()),
+                       monthly_enabled=True, monthly_admin_only=False)
+    try:
+        bind_monthly_offers(legacy.engine, lava.recurring, {plan_id: offer_id})
+        for oid in (order_id, other_id):
+            lava.create_monthly_order(oid, 123, plan_id, 1, "https://shop.example.invalid",
+                                      admin_access=False, admin_only_required=False)
+        assert lava.start_invoice(order_id, "buyer@example.invalid")["status"] == "review"
+        assert lava.start_invoice(order_id, "buyer@example.invalid")["status"] == "review"
+        with pytest.raises(OrderConflict):
+            lava.start_invoice(other_id, "buyer@example.invalid")
+        assert posts == ["POST"]
+        assert lava.reconcile(order_id, manual=True)["status"] == "paid"
+        assert lava.order(order_id)["provider_id"] == parent_id
+        assert lava.reconcile(order_id, manual=True)["status"] == "paid"
+        with legacy.engine.connect() as db:
+            assert db.scalar(sa.select(sa.func.count()).select_from(outbox)) == 1
+        assert posts == ["POST"]
+    finally:
+        client.http.close()
