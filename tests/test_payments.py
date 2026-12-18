@@ -694,3 +694,47 @@ def test_admin_only_tariff_checks_authorization_again_before_invoice(setup):
         assert calls == ["POST"]
     finally:
         client.http.close()
+
+
+
+def test_lava_plain_email_lookup_is_scoped_and_expires_old_drafts(setup):
+    legacy, _, _, plan_id = setup
+    client = LavaTop("synthetic", transport=httpx.MockTransport(
+        lambda request: pytest.fail("Lookup must not call Lava"),
+    ))
+    lava = LavaBilling(legacy.engine, client, "merchant", uuid4())
+    url = "https://t.me/synthetic_bot"
+    owner, other = 123, 456
+    first, foreign, web, stale = (uuid4() for _ in range(4))
+    try:
+        with legacy.engine.begin() as db:
+            db.execute(users.insert().values(id=other))
+        for order_id, user_id, return_url in (
+            (first, owner, url), (foreign, other, url),
+            (web, owner, "https://shop.example.invalid"), (stale, owner, url),
+        ):
+            lava.create_order(order_id, user_id, plan_id, 1, return_url)
+        with legacy.engine.begin() as db:
+            db.execute(orders.update().where(orders.c.id == stale).values(
+                created_at=sa.func.now() - timedelta(hours=1),
+            ))
+
+        def lookup(user_id, admin_access=False, admin_only_required=False):
+            return lava.recent_bot_email_orders(
+                user_id, url, admin_access=admin_access, admin_only_required=admin_only_required,
+            )
+
+        assert [row["id"] for row in lookup(owner)] == [first]
+        assert [row["id"] for row in lookup(other)] == [foreign]
+        assert not lookup(owner, admin_access=True, admin_only_required=True)
+        with legacy.engine.begin() as db:
+            db.execute(plans.update().where(plans.c.id == plan_id).values(admin_only=True))
+        assert not lookup(owner)
+        assert [row["id"] for row in lookup(owner, True, True)] == [first]
+        with legacy.engine.begin() as db:
+            db.execute(attempts.insert().values(order_id=first, offer_id=lava.offer))
+            db.execute(orders.update().where(orders.c.id == first).values(status="review"))
+        row, = lookup(owner, True, True)
+        assert row["attempted"] and row["status"] == "review"
+    finally:
+        client.http.close()

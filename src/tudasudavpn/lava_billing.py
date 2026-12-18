@@ -14,6 +14,7 @@ from tudasudavpn.payments import Billing, OrderConflict, Payment, orders
 log = logging.getLogger(__name__)
 POLL_INTERVAL = timedelta(seconds=15)
 POLL_WINDOW = timedelta(minutes=5)
+EMAIL_DRAFT_WINDOW = timedelta(minutes=30)
 attempts = sa.Table(
     "lava_invoice_attempts", metadata,
     sa.Column("order_id", sa.ForeignKey(orders.c.id), primary_key=True),
@@ -37,6 +38,27 @@ class LavaBilling(Billing):
         self.http = client.http
         self.shop_id = merchant
         self.offer = offer
+
+    def recent_bot_email_orders(
+        self, user_id: int, return_url: str, *, admin_access: bool,
+        admin_only_required: bool,
+    ):
+        """At most two recent owned bot orders; no guessing among checkout intents."""
+        query = sa.select(
+            orders.c.id, orders.c.status,
+            sa.exists(sa.select(1).where(attempts.c.order_id == orders.c.id)).label("attempted"),
+        ).join(plans, plans.c.id == orders.c.plan_id).where(
+            self.scope(), orders.c.user_id == user_id, orders.c.return_url == return_url,
+            orders.c.created_at >= datetime.now(timezone.utc) - EMAIL_DRAFT_WINDOW,
+        )
+        if not admin_access:
+            query = query.where(~plans.c.admin_only)
+        if admin_only_required:
+            query = query.where(plans.c.admin_only)
+        with self.engine.connect() as db:
+            return db.execute(
+                query.order_by(orders.c.created_at.desc(), orders.c.id).limit(2),
+            ).mappings().all()
 
     def start_invoice(
         self, order_id: UUID, email: str, *, admin_access: bool = False,
