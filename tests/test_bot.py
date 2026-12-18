@@ -35,6 +35,7 @@ from tudasudavpn.control_store import nodes, settings_events
 from tudasudavpn.device_guides import DEVICE_GUIDES, GUIDES, ROUTER_GUIDES
 from tudasudavpn.finance import expenses
 from tudasudavpn.fulfillment import metadata as assignment_metadata
+from tudasudavpn.lava_billing import LavaBilling
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants, grants
 from tudasudavpn.notices import jobs, rules
 from tudasudavpn.operations import QUEUE_LABELS, Operations
@@ -72,7 +73,7 @@ class Telegram:
 
     async def send(
         self, value, *, user=USER, chat_type="private", chat_id=None, message_id=1, photo=None,
-        reply_to=None, reply_sender=None,
+        reply_to=None, reply_sender=None, reply_text="Test prompt",
     ):
         self.api.reset_mock()
         actor = {"id": user, "is_bot": False, "first_name": "Test"}
@@ -96,7 +97,7 @@ class Telegram:
             reply = {**message, "message_id": reply_to, "from": {
                 "id": self.bot.id if reply_sender is None else reply_sender,
                 "is_bot": reply_sender is None, "first_name": "Prompt",
-            }, "text": "Test prompt"}
+            }, "text": reply_text}
             payload = {"message": {**message, "from": actor, "text": value,
                                    "reply_to_message": reply}}
         elif value.startswith("/"):
@@ -113,12 +114,12 @@ class Telegram:
 
 
 def telegram(bot, store, cipher=None, *, test_billing=None, subscription_links=None,
-             live_billing=None, payment_test=True):
+             live_billing=None, payment_test=True, lava_billing=None):
     dispatcher = Dispatcher()
     dispatcher.include_router(build_router(
         Settings("unused", frozenset({ADMIN})), store, cipher,
         subscription_links=subscription_links, test_billing=test_billing,
-        live_billing=live_billing, payment_test=payment_test,
+        live_billing=live_billing, payment_test=payment_test, lava_billing=lava_billing,
     ))
     api = AsyncMock(return_value=True)
     client = Telegram(bot, dispatcher, api)
@@ -1581,5 +1582,80 @@ def test_operator_queue_snapshot_counts_only_unresolved_work(database_url):
             async with engine.begin() as db:
                 await db.execute(sa.schema.DropSchema(schema, cascade=True, if_exists=True))
             await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_lava_checkout_private_email_and_owned_manual_check():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        store.list_plans.return_value = [Plan(
+            id=6, name="Базовая", duration_days=30, price_stars=1,
+            published=True, revision=2, price_kopecks=100_000,
+        )]
+        billing = Mock(spec=Billing)
+        billing.test_mode = False
+        lava = Mock(spec=LavaBilling)
+        lava.client = Mock()
+        orders_by_id = {}
+
+        def create(order_id, user, plan, revision, return_url):
+            assert (plan, revision) == (6, 2)
+            assert return_url == "https://t.me/synthetic_bot"
+            return orders_by_id.setdefault(order_id, {
+                "id": order_id, "user_id": user, "status": "creating",
+                "plan_name": "Базовая", "amount_kopecks": 100_000,
+                "checkout_url": None,
+            })
+
+        def start(order_id, email):
+            assert email == "buyer@example.invalid"
+            order = orders_by_id[order_id]
+            order.update(status="pending", checkout_url="https://checkout.example.invalid")
+            return order
+
+        def check(order_id, user_id):
+            order = orders_by_id[order_id]
+            if order["user_id"] != user_id:
+                raise PaymentError()
+            return dict(order, status="paid")
+
+        lava.create_order.side_effect = create
+        lava.order.side_effect = orders_by_id.get
+        lava.start_invoice.side_effect = start
+        lava.manual_check.side_effect = check
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(
+                bot, store, live_billing=billing, payment_test=False, lava_billing=lava,
+            )
+            _, catalog = await client.send("vpn:catalog:0")
+            buttons = {b.callback_data for row in catalog.reply_markup.inline_keyboard for b in row}
+            assert "vpn:lava_pay:6:2" in buttons
+            assert "vpn:live_pay:6:2" not in buttons
+            denied, = await client.send("vpn:live_pay:6:2")
+            assert denied.show_alert
+            billing.create_order.assert_not_called()
+            denied, = await client.send("vpn:lava_pay:6:2", chat_type="group", chat_id=-1)
+            assert denied.show_alert
+            lava.create_order.assert_not_called()
+            _, _, prompt = await client.send("vpn:lava_pay:6:2", message_id=10)
+            assert isinstance(prompt.reply_markup, ForceReply)
+            order_id = next(iter(orders_by_id))
+            await client.send(
+                "buyer@example.invalid", user=SECOND_USER,
+                reply_to=client.prompt_id, reply_text=prompt.text,
+            )
+            lava.start_invoice.assert_not_called()
+            response, = await client.send(
+                "buyer@example.invalid", reply_to=client.prompt_id, reply_text=prompt.text,
+            )
+            assert "15 секунд" in response.text
+            assert response.reply_markup.inline_keyboard[0][0].url == (
+                "https://checkout.example.invalid"
+            )
+            await client.send(f"vpn:lava_check:{order_id.hex}", user=SECOND_USER)
+            responses = await client.send(f"vpn:lava_check:{order_id.hex}")
+            assert "подтвердила оплату" in responses[-1].text
+            assert lava.manual_check.call_args.args == (order_id, USER)
 
     asyncio.run(scenario())

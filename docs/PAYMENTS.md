@@ -1,6 +1,9 @@
 # YooKassa: test and explicitly authorized live payment backend
 
-YooKassa is the primary RUB provider for an independent website. In-Telegram
+Legacy YooKassa operations remain supported for historical RUB orders.
+After the Lava cutover (PAYMENT_NEW_PROVIDER=lava_top), do not open new YooKassa
+checkout; follow LAVA_TOP.md for new sales. The historical instructions below
+also describe the explicit rollback or isolated test route. In-Telegram
 digital sales remain subject to the Telegram Stars requirement.
 
 Configure a RUB price via the admin card's /plan_rub command (separate from

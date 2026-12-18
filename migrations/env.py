@@ -11,6 +11,7 @@ from tudasudavpn.control_store import metadata as control_metadata
 from tudasudavpn.customer_admin import access_events
 from tudasudavpn.finance import expenses
 from tudasudavpn.fulfillment import metadata as fulfillment_metadata
+from tudasudavpn.lava_billing import attempts
 from tudasudavpn.notices import rules
 from tudasudavpn.payments import orders
 from tudasudavpn.promotions import promotions
@@ -20,6 +21,7 @@ from tudasudavpn.support import tickets
 from tudasudavpn.trials import trials
 
 assert orders.metadata is bot_metadata and access_events.metadata is bot_metadata
+assert attempts.metadata is bot_metadata
 assert campaigns.metadata is bot_metadata
 assert rules.metadata is bot_metadata
 assert trials.metadata is bot_metadata

@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tudasudavpn.bot_store import metadata, plans, users
 from tudasudavpn.promotions import PromoConflict, normalize_code, promotions
+
+# python -m must share the same metadata and classes as registry imports.
+if __name__ == "__main__":
+    sys.modules["tudasudavpn.payments"] = sys.modules[__name__]
 
 log = logging.getLogger(__name__)
 orders = sa.Table(
@@ -36,6 +41,8 @@ orders = sa.Table(
     sa.Column("currency", sa.String(3), nullable=False, server_default="RUB"),
     sa.Column("status", sa.String(16), nullable=False, server_default="creating"),
     sa.Column("provider_id", sa.Uuid(), unique=True),
+    sa.Column("provider_name", sa.String(16), nullable=False, server_default="yookassa"),
+    sa.CheckConstraint("provider_name IN ('yookassa', 'lava_top')", name="ck_order_provider"),
     sa.Column("provider_test", sa.Boolean(), nullable=False, server_default=sa.true()),
     sa.Column("provider_shop_id", sa.String(64)),
     sa.CheckConstraint("provider_test OR provider_shop_id IS NOT NULL",
@@ -230,6 +237,8 @@ class YooKassa:
 
 
 class Billing:
+    provider_name = "yookassa"
+
     def __init__(self, engine: Engine, provider: YooKassa):
         self.engine = engine
         self.provider = provider
@@ -240,10 +249,12 @@ class Billing:
         shop = orders.c.provider_shop_id == self.shop_id
         if self.test_mode:
             shop = sa.or_(shop, orders.c.provider_shop_id.is_(None))
-        return sa.and_(orders.c.provider_test == self.test_mode, shop)
+        return sa.and_(orders.c.provider_name == self.provider_name,
+                       orders.c.provider_test == self.test_mode, shop)
 
     def matches(self, row) -> bool:
-        return (row["provider_test"] is self.test_mode
+        return (row["provider_name"] == self.provider_name
+                and row["provider_test"] is self.test_mode
                 and (row["provider_shop_id"] == self.shop_id
                      or (self.test_mode and row["provider_shop_id"] is None)))
 
@@ -288,6 +299,7 @@ class Billing:
                 db.execute(insert(orders).values(
                     id=order_id, user_id=user_id, plan_id=plan_id, plan_revision=revision,
                     access_epoch=customer.access_epoch,
+                    provider_name=self.provider_name,
                     provider_test=self.test_mode, provider_shop_id=self.shop_id,
                     plan_name=plan["name"], duration_days=plan["duration_days"] + bonus_days,
                     amount_kopecks=plan["price_kopecks"] - discount, return_url=return_url,
@@ -316,7 +328,7 @@ class Billing:
         count, own = db.execute(sa.select(
             sa.func.count(), sa.func.count().filter(orders.c.user_id == user_id),
         ).where(orders.c.promo_code == code, orders.c.status != "canceled",
-                self.scope())).one()
+                orders.c.provider_test == self.test_mode)).one()
         if own or count >= promo["max_orders"]:
             raise OrderConflict("Promotion unavailable")
         price = plan["price_kopecks"]
@@ -464,6 +476,15 @@ def payment_test_mode() -> bool:
     return mode == "test"
 
 
+def new_order_provider() -> str:
+    """Select the sole provider for new sales independently of legacy polling."""
+    default = "lava_top" if os.environ.get("LAVA_LIVE_ENABLED") == "1" else "yookassa"
+    provider = os.environ.get("PAYMENT_NEW_PROVIDER", default)
+    if provider not in {"lava_top", "yookassa"}:
+        raise ValueError("Invalid new payment provider")
+    return provider
+
+
 def billing_from_env() -> Billing:
     test_mode = payment_test_mode()
     flag = "YOOKASSA_TEST_ENABLED" if test_mode else "YOOKASSA_LIVE_ENABLED"
@@ -477,17 +498,40 @@ def billing_from_env() -> Billing:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    billing = billing_from_env()
+    from tudasudavpn.payment_registry import billing_registry_from_env
+
+    billing = billing_registry_from_env()
     interval = int(os.environ.get("PAYMENT_POLL_SECONDS", "15"))
     if not 1 <= interval <= 3600:
         raise ValueError("Invalid payment polling interval")
     try:
-        while True:
-            billing.run_due()
-            time.sleep(interval)
+        # The due timestamps, not the process tick, determine provider API cadence.
+        # Keep Lava independent of potentially slow YooKassa requests.
+        from concurrent.futures import ThreadPoolExecutor
+
+        def poll(provider):
+            try:
+                return provider.run_due()
+            except Exception:
+                log.error("Payment polling failed for %s", provider.provider_name)
+                return 0
+
+        with ThreadPoolExecutor(max_workers=len(billing.providers)) as pool:
+            jobs = {}
+            due = {provider: 0.0 for provider in billing.providers}
+            while True:
+                now = time.monotonic()
+                for provider in billing.providers:
+                    job = jobs.get(provider)
+                    if job is not None and not job.done():
+                        continue
+                    if now < due[provider]:
+                        continue
+                    jobs[provider] = pool.submit(poll, provider)
+                    due[provider] = now + (1 if provider.provider_name == "lava_top" else interval)
+                time.sleep(0.5)
     finally:
-        billing.provider.http.close()
-        billing.engine.dispose()
+        billing.close()
 
 
 if __name__ == "__main__":

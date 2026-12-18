@@ -19,7 +19,8 @@ from tudasudavpn.access_policy import pending_revocation, revoked_after
 from tudasudavpn.bot_store import key_reissues, pending_key_reissue, subscriptions, users
 from tudasudavpn.control_store import ControlStore, nodes
 from tudasudavpn.manual_grants import grants, prepared_grant
-from tudasudavpn.payments import Billing, billing_from_env, orders, outbox, payment_test_mode
+from tudasudavpn.payment_registry import BillingRegistry, billing_registry_from_env
+from tudasudavpn.payments import Billing, orders, outbox, payment_test_mode
 from tudasudavpn.referrals import awards, qualified_order
 from tudasudavpn.trials import has_access_history, trials
 from tudasudavpn.vpn import Credential
@@ -85,7 +86,7 @@ class TestNode:
 
 class Fulfillment:
     def __init__(
-        self, billing: Billing | None, control: ControlStore, cipher: Fernet,
+        self, billing: Billing | BillingRegistry | None, control: ControlStore, cipher: Fernet,
         node: TestNode | tuple[TestNode, ...], *, test_mode: bool = True,
     ):
         if billing is not None and billing.engine is not control.engine:
@@ -639,7 +640,8 @@ def run_from_env(*, check_only: bool) -> None:
     interval = int(os.environ.get("FULFILLMENT_POLL_SECONDS", "15"))
     if not 1 <= interval <= 3600:
         raise ValueError("Invalid fulfillment polling interval")
-    billing = None if os.environ.get(f"{prefix}_MANUAL_ONLY") == "1" else billing_from_env()
+    billing = (None if os.environ.get(f"{prefix}_MANUAL_ONLY") == "1"
+               else billing_registry_from_env())
     engine = billing.engine if billing else sa.create_engine(
         os.environ["DATABASE_URL"], hide_parameters=True, pool_pre_ping=True,
     )
@@ -666,8 +668,9 @@ def run_from_env(*, check_only: bool) -> None:
             time.sleep(interval)
     finally:
         if billing is not None:
-            billing.provider.http.close()
-        engine.dispose()
+            billing.close()
+        else:
+            engine.dispose()
 
 
 if __name__ == "__main__":

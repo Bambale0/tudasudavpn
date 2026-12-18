@@ -1,4 +1,4 @@
-"""Independent storefront that redirects to a YooKassa-hosted payment page."""
+"""Independent authenticated storefront with a single selected payment provider."""
 
 import os
 import secrets
@@ -22,12 +22,15 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
 from tudasudavpn.bot_store import plans, users
+from tudasudavpn.lava_billing import LavaBilling
+from tudasudavpn.payment_registry import billing_registry_from_env
 from tudasudavpn.payments import (
     Billing,
     OrderConflict,
     PaymentError,
     billing_from_env,
     https_url,
+    new_order_provider,
     orders,
 )
 
@@ -82,7 +85,10 @@ def page(title: str, content: str, *, status_code: int = 200) -> HTMLResponse:
     )
 
 
-def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
+def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=None) -> FastAPI:
+    lookup = lookup if lookup is not None else billing
+    lava = isinstance(billing, LavaBilling)
+    provider_label = "Lava.top" if lava else "ЮKassa"
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         SessionMiddleware, secret_key=settings.session_key, session_cookie="__Host-vpn-checkout",
@@ -90,6 +96,7 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
     )
     intents = URLSafeTimedSerializer(settings.session_key, salt="tudasudavpn-order-intent-v1")
     logout_csrf = URLSafeTimedSerializer(settings.session_key, salt="tudasudavpn-logout-v1")
+    check_csrf = URLSafeTimedSerializer(settings.session_key, salt="tudasudavpn-check-v1")
 
     def can_purchase(db, user_id: int) -> bool:
         return db.scalar(sa.select(users.c.blocked).where(users.c.id == user_id)) is False
@@ -155,22 +162,27 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
                 plans.c.price_kopecks,
             ).where(plans.c.published, plans.c.price_kopecks > 0).order_by(plans.c.id)).all()
             recent = db.execute(sa.select(orders.c.id, orders.c.plan_name).where(
-                orders.c.user_id == request.session["user_id"], billing.scope(),
+                orders.c.user_id == request.session["user_id"], lookup.scope(),
             ).order_by(orders.c.created_at.desc(), orders.c.id.desc()).limit(5)).all()
         cards = []
         for plan in available if allowed else ():
             intent = intents.dumps([
                 request.session["nonce"], str(uuid4()), plan.id, plan.revision,
-                billing.test_mode, billing.shop_id,
+                billing.test_mode, billing.shop_id, billing.provider_name,
             ])
             amount = plan.price_kopecks
+            email_field = (
+                '<label>Email для оплаты <input name="email" type="email" '
+                'maxlength="254" required autocomplete="email"></label><br>' if lava else ""
+            )
             cards.append(
                 f'<article><h2>{escape(plan.name)}</h2>'
                 f'<p>{plan.duration_days} дн. · {amount // 100}.{amount % 100:02d} ₽</p>'
                 f'<form method="post" action="/orders">'
                 f'<input type="hidden" name="intent" value="{escape(intent)}">'
                 f'<label>Промокод, если есть <input name="promo_code" maxlength="32"></label><br>'
-                f'<button type="submit">Перейти к оплате в ЮKassa</button></form></article>'
+                + email_field + f'<button type="submit">Перейти к оплате в {provider_label}'
+                '</button></form></article>'
             )
         catalog_text = "".join(cards) or (
             "<p>Доступных тарифов пока нет. Загляните позже или создайте обращение в боте.</p>"
@@ -184,9 +196,10 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
             )
             catalog_text += f"<h2>Последние заказы</h2><ul>{items}</ul>"
         logout = escape(logout_csrf.dumps(request.session["nonce"]))
+        mode = "Тестовая оплата" if billing.test_mode else "Оплата"
         return page(
-            "Тарифы", '<p><strong>Тестовая оплата через ЮKassa.</strong></p>'
-            '<p>Выберите тариф. Промокод можно добавить перед переходом в ЮKassa. '
+            "Тарифы", f'<p><strong>{mode} через {provider_label}.</strong></p>'
+            f'<p>Выберите тариф. Промокод можно добавить перед переходом в {provider_label}. '
             'Статус созданного заказа доступен в списке ниже.</p>' + catalog_text
             + f'<form method="post" action="/logout"><input type="hidden" name="token" '
             f'value="{logout}"><button type="submit">Выйти</button></form>',
@@ -251,6 +264,7 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
     def start_order(
         request: Request, intent: str = Form(max_length=1024),
         promo_code: str | None = Form(default=None, max_length=32),
+        email: str | None = Form(default=None, max_length=254),
     ):
         if "user_id" not in request.session:
             return page(
@@ -260,11 +274,12 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
                 status_code=401,
             )
         try:
-            nonce, raw_id, plan_id, revision, test_mode, shop_id = intents.loads(
+            nonce, raw_id, plan_id, revision, test_mode, shop_id, provider = intents.loads(
                 intent, max_age=INTENT_TTL,
             )
             if (not secrets.compare_digest(nonce, request.session["nonce"])
-                    or test_mode is not billing.test_mode or shop_id != billing.shop_id):
+                    or test_mode is not billing.test_mode or shop_id != billing.shop_id
+                    or provider != billing.provider_name):
                 raise ValueError
             order_id = UUID(raw_id)
         except (BadData, TypeError, ValueError):
@@ -274,6 +289,12 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
                 '<p><a href="/">Вернуться к тарифам</a></p>',
                 status_code=403,
             )
+        if lava:
+            try:
+                billing.client.validate_email(email)
+            except ValueError:
+                return page("Укажите корректный email", '<p><a href="/">К тарифам</a></p>',
+                            status_code=422)
         location = f"/orders/{order_id}"
         with billing.engine.connect() as db:
             if not can_purchase(db, request.session["user_id"]):
@@ -297,7 +318,9 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
                 status_code=409,
             )
         try:
-            order = billing.reconcile(order_id)
+            order = (
+                billing.start_invoice(order_id, email) if lava else billing.reconcile(order_id)
+            )
         except PaymentError:
             return RedirectResponse(location, status_code=303)
         if order["status"] == "pending" and order["checkout_url"]:
@@ -314,7 +337,7 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
                 '<p><a href="/auth/telegram">Войти через Telegram</a></p>',
                 status_code=401,
             )
-        order = billing.order(order_id)
+        order = lookup.order(order_id)
         if order is None or order["user_id"] != request.session["user_id"]:
             return page(
                 "Заказ недоступен",
@@ -324,7 +347,7 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
             )
         status = {
             "creating": "Заказ создаётся. Обновите страницу через несколько секунд.",
-            "pending": "Ожидаем подтверждения оплаты от ЮKassa. Если вы уже оплатили, "
+            "pending": "Ожидаем подтверждения оплаты. Если вы уже оплатили, "
                        "подождите немного и обновите страницу.",
             "paid": "Оплата подтверждена. Откройте «Моя подписка» в Telegram-боте. "
                     "Ключ появится там, когда доступ будет готов.",
@@ -350,9 +373,38 @@ def create_app(billing: Billing, settings: CheckoutSettings, login) -> FastAPI:
             allowed = can_purchase(db, request.session["user_id"])
         if allowed and order["status"] == "pending" and order["checkout_url"]:
             content += (f'<p><a href="{escape(order["checkout_url"])}">'
-                        'Открыть страницу оплаты в ЮKassa</a></p>')
+                        'Открыть страницу оплаты</a></p>')
+        if order["provider_name"] == "lava_top" and order["status"] in ("pending", "review"):
+            token = escape(check_csrf.dumps([request.session["nonce"], str(order_id)]))
+            content += (
+                '<p>Автоматическая проверка каждые 15 секунд в течение 5 минут.</p>'
+                f'<form method="post" action="/orders/{order_id}/check">'
+                f'<input type="hidden" name="token" value="{token}">'
+                '<button type="submit">Проверить оплату</button></form>'
+            )
         content += f'<p>Номер заказа <code>{order_id}</code></p>'
         return page("Заказ", content + '<p><a href="/">К тарифам и заказам</a></p>')
+
+    @app.post("/orders/{order_id}/check")
+    def check_order(request: Request, order_id: UUID, token: str = Form(max_length=1024)):
+        try:
+            if ("user_id" not in request.session or check_csrf.loads(token, max_age=3600)
+                    != [request.session.get("nonce"), str(order_id)]):
+                raise ValueError
+        except (BadData, ValueError):
+            return page("Заказ недоступен", '<p><a href="/">К тарифам</a></p>',
+                        status_code=403)
+        order = lookup.order(order_id)
+        if (order is None or order["user_id"] != request.session["user_id"]
+                or order["provider_name"] != "lava_top"):
+            return page("Заказ недоступен", '<p><a href="/">К тарифам</a></p>',
+                        status_code=404)
+        provider = lookup.for_row(order) if lookup is not billing else billing
+        try:
+            provider.manual_check(order_id, request.session["user_id"])
+        except PaymentError:
+            pass
+        return RedirectResponse(f"/orders/{order_id}", status_code=303)
 
     return app
 
@@ -362,4 +414,11 @@ def app_factory() -> FastAPI:
         os.environ["CHECKOUT_ORIGIN"], os.environ["CHECKOUT_SESSION_KEY"],
         os.environ["TELEGRAM_LOGIN_CLIENT_ID"], os.environ["TELEGRAM_LOGIN_CLIENT_SECRET"],
     )
+    if new_order_provider() == "lava_top":
+        registry = billing_registry_from_env()
+        lava = next((p for p in registry.providers if p.provider_name == "lava_top"), None)
+        if lava is None:
+            registry.close()
+            raise RuntimeError("Lava checkout is disabled")
+        return create_app(lava, settings, telegram_login(settings), lookup=registry)
     return create_app(billing_from_env(), settings, telegram_login(settings))

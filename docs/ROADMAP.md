@@ -7,7 +7,7 @@ Telegram-only customer UI and full administrator UI. Initial architecture: Pytho
 | VPN-01 | Scaffold, config validation, private admin auth, test infrastructure. |
 | VPN-02 | Node registration, authenticated control channel, provisioning/revocation, health checks, reconciliation after restarts, actual connectivity test. |
 | VPN-03 | Start, catalog, subscription details, device instructions, support, QR/config retrieval. No inaccessible buttons. |
-| VPN-04 | Configurable plans and periods, immutable order snapshots, YooKassa RUB web payments, Stars only for in-Telegram purchases, refunds, unique payment IDs, transactional outbox, retries, expiry and renewal. No activation before payment verification. |
+| VPN-04 | Configurable plans and periods, immutable order snapshots, Lava.top RUB web payments, legacy YooKassa reconciliation, Stars only for in-Telegram purchases, refunds, unique payment IDs, transactional outbox, retries, expiry and renewal. No activation before payment verification. |
 | VPN-05 | Admin search and paginated user cards, grant/revoke/extend subscriptions, keys, blocked users, audited actions with confirmation. |
 | VPN-06 | Node lifecycle, capacity, maintenance mode, assignments, health and metrics. Initial host bootstrap remains an infrastructure operation. |
 | VPN-07 | Broadcast draft, preview, segment selection, confirmation, progress, cancellation, rate limits and retries; configurable notifications. |
