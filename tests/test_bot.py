@@ -1708,12 +1708,13 @@ def test_lava_accepts_plain_email_only_for_an_unambiguous_owned_bot_order():
             assert not await client.send("not an email", plain_text=True, user=ADMIN)
             lava.recent_bot_email_orders.assert_not_called()
             lava.recent_bot_email_orders.return_value = []
-            assert not await client.send("buyer@example.invalid", plain_text=True, user=ADMIN)
+            get_me, = await client.send("buyer@example.invalid", plain_text=True, user=ADMIN)
+            assert isinstance(get_me, GetMe)
             lava.start_invoice.assert_not_called()
             lava.recent_bot_email_orders.return_value = [
                 draft, {"id": other_id, "status": "creating", "attempted": False},
             ]
-            response, = await client.send("buyer@example.invalid", plain_text=True, user=ADMIN)
+            _, response = await client.send("buyer@example.invalid", plain_text=True, user=ADMIN)
             assert "несколько заказов" in response.text
             lava.start_invoice.assert_not_called()
             lava.recent_bot_email_orders.return_value = [draft]
