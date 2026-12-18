@@ -133,9 +133,11 @@ class LavaTop:
 
     def find_invoice(
         self, order_id: UUID, *, since: datetime, until: datetime,
-        deadline: datetime | None = None,
+        deadline: datetime | None = None, invoice_type: str = "INVOICE",
     ) -> UUID | None:
         """Recover a lost POST result, never use a partial or ambiguous history scan."""
+        if invoice_type not in {"INVOICE", "SUBSCRIPTION_FIRST_INVOICE"}:
+            raise ValueError("Unsupported initial invoice type")
         found: set[UUID] = set()
         seen: set[UUID] = set()
         expected_total = None
@@ -145,7 +147,7 @@ class LavaTop:
                     raise ValueError("Automatic invoice history window expired")
                 response = self.http.get("/api/v2/invoices", params=[
                     ("beginDate", since.isoformat()), ("endDate", until.isoformat()),
-                    ("currencies", "RUB"), ("invoiceTypes", "INVOICE"),
+                    ("currencies", "RUB"), ("invoiceTypes", invoice_type),
                     *[("invoiceStatuses", status) for status in (
                         "NEW", "IN_PROGRESS", "COMPLETED", "FAILED",
                     )],
@@ -166,7 +168,7 @@ class LavaTop:
                         raise ValueError("Repeated invoice")
                     seen.add(invoice_id)
                     if ((item.get("clientUtm") or {}).get("utm_content") == str(order_id)
-                            and item.get("type") == "INVOICE"):
+                            and item.get("type") == invoice_type):
                         found.add(invoice_id)
                 if len(seen) == total:
                     if len(found) > 1:
