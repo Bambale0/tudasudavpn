@@ -1599,7 +1599,8 @@ def test_lava_checkout_private_email_and_owned_manual_check():
         lava.client = Mock()
         orders_by_id = {}
 
-        def create(order_id, user, plan, revision, return_url):
+        def create(order_id, user, plan, revision, return_url, *, admin_access):
+            assert not admin_access
             assert (plan, revision) == (6, 2)
             assert return_url == "https://t.me/synthetic_bot"
             return orders_by_id.setdefault(order_id, {
@@ -1608,7 +1609,8 @@ def test_lava_checkout_private_email_and_owned_manual_check():
                 "checkout_url": None,
             })
 
-        def start(order_id, email):
+        def start(order_id, email, *, admin_access):
+            assert not admin_access
             assert email == "buyer@example.invalid"
             order = orders_by_id[order_id]
             order.update(status="pending", checkout_url="https://checkout.example.invalid")
@@ -1657,5 +1659,36 @@ def test_lava_checkout_private_email_and_owned_manual_check():
             responses = await client.send(f"vpn:lava_check:{order_id.hex}")
             assert "подтвердила оплату" in responses[-1].text
             assert lava.manual_check.call_args.args == (order_id, USER)
+
+    asyncio.run(scenario())
+
+
+def test_admin_payment_tariff_card_requires_admin_and_live_lava():
+    async def scenario():
+        store = AsyncMock(spec=BotStore)
+        plan = Plan("Контрольная оплата", 1, 1, True, 6, 2, 10000, True)
+        store.plan.return_value = plan
+        lava = Mock(spec=LavaBilling)
+
+        def create(_id, _user, _plan, _revision, _url, *, admin_access):
+            if not admin_access:
+                raise PaymentError("Tariff unavailable")
+            return {"status": "creating", "plan_name": plan.name,
+                    "amount_kopecks": plan.price_kopecks}
+
+        lava.create_order.side_effect = create
+        async with Bot("12345:synthetic") as bot:
+            client = telegram(bot, store, payment_test=False, lava_billing=lava)
+            denied, = await client.send("vpn:admin:plan:6", user=USER)
+            assert denied.show_alert
+            _, card = await client.send("vpn:admin:plan:6", user=ADMIN)
+            buttons = {b.callback_data for row in card.reply_markup.inline_keyboard for b in row}
+            assert "vpn:lava_pay:6:2" in buttons
+            responses = await client.send("vpn:lava_pay:6:2", user=USER)
+            assert "Заказ недоступен" in responses[-1].text
+            assert lava.create_order.call_args.kwargs["admin_access"] is False
+            responses = await client.send("vpn:lava_pay:6:2", user=ADMIN)
+            assert isinstance(responses[-1].reply_markup, ForceReply)
+            assert lava.create_order.call_args.kwargs["admin_access"] is True
 
     asyncio.run(scenario())

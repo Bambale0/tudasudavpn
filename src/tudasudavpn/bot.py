@@ -1145,6 +1145,7 @@ def build_router(
             order = await asyncio.to_thread(
                 lava_billing.create_order, order_id, user_id, plan_id, revision,
                 f"https://t.me/{bot_user.username}",
+                admin_access=can_admin(user_id, message.chat.type, settings.admin_ids),
             )
         except PaymentError:
             await message.answer("Заказ недоступен. Откройте актуальный список тарифов.")
@@ -1175,7 +1176,10 @@ def build_router(
                 return
             email = (message.text or "").strip()
             lava_billing.client.validate_email(email)
-            order = await asyncio.to_thread(lava_billing.start_invoice, order_id, email)
+            order = await asyncio.to_thread(
+                lava_billing.start_invoice, order_id, email,
+                admin_access=can_admin(actor.id, message.chat.type, settings.admin_ids),
+            )
         except ValueError:
             await message.answer("Укажите корректный email в ответе на исходный запрос.")
             return
@@ -1615,6 +1619,8 @@ def build_router(
             line = f"{plan.name} · {plan.duration_days} дн. · {price}"
             if admin:
                 line += " · " + ("виден" if plan.published else "скрыт")
+                if plan.admin_only:
+                    line += " · только администраторы"
             lines.append(line)
         title = "Все тарифы" if admin else "Тарифы"
         empty = "На этой странице нет тарифов." if page else "Тарифов пока нет."
@@ -1737,9 +1743,16 @@ def build_router(
 
     async def show_plan(message: Message, plan: Plan) -> None:
         visible = "Опубликован" if plan.published else "Скрыт"
+        if plan.admin_only:
+            visible += " · только администраторы"
         rub = plan.price_kopecks
         rub_label = "не задана" if rub is None else f"{rub // 100}.{rub % 100:02d} ₽"
         target = 0 if plan.published else 1
+        test_payment = (
+            ((("Контрольная оплата Lava.top", f"lava_pay:{plan.id:x}:{plan.revision:x}"),),)
+            if plan.admin_only and plan.published and rub and lava_billing is not None
+            else ()
+        )
         await answer_menu(
             message,
             f"Тариф #{plan.id}\n{plan.name}\n{plan.duration_days} дн. · {plan.price_stars} ⭐\n"
@@ -1750,6 +1763,7 @@ def build_router(
                  ("Изменить цену ₽", f"admin:pr:{plan.id}:{plan.revision}")),
                 (("Скрыть" if plan.published else "Опубликовать",
                   f"admin:vis:{plan.id}:{plan.revision}:{target}"),),
+                *test_payment,
                 (("Все тарифы", "admin:catalog:0"), ADMIN_HOME),
                 primary=f"admin:pe:{plan.id}:{plan.revision}",
             ),
@@ -2374,7 +2388,8 @@ def build_router(
                     if not 1 <= plan_id <= 2**63 - 1:
                         raise DraftConflict
                     plan = await store.plan(plan_id)
-                    if plan is None or (row["kind"] != "grant" and not plan.published):
+                    if plan is None or (row["kind"] != "grant"
+                                        and (not plan.published or plan.admin_only)):
                         raise DraftConflict
                     data = dict(row["data"])
                     if row["kind"] in {"ref_rule", "trial_rule"}:

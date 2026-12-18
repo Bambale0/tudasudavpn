@@ -51,6 +51,7 @@ pg psql -X -U vpn_test --dbname="$restored" --set=ON_ERROR_STOP=1 <<'SQL'
 DO $$
 BEGIN
     IF (SELECT count(*) FROM telegram_users) <> 4
+       OR (SELECT count(*) FROM vpn_plans WHERE admin_only AND price_kopecks=10000) <> 1
        OR (SELECT count(*) FROM payment_orders) <> 4
        OR (SELECT sum(amount_kopecks) FROM payment_orders) <> 400000
        OR (SELECT sum(refunded_kopecks) FROM payment_orders) <> 1000

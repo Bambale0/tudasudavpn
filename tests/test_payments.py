@@ -591,18 +591,33 @@ def test_lava_web_checkout_requires_email_and_never_recreates_invoice(setup):
         })
 
     class Login:
-        async def authorize_access_token(self, _request):
-            return {"userinfo": {"id": 123}}
+        user_id = 123
 
+        async def authorize_access_token(self, _request):
+            return {"userinfo": {"id": self.user_id}}
+
+    with legacy.engine.begin() as db:
+        db.execute(plans.insert().values(
+            name="Admin-only smoke", duration_days=1, price_stars=1, price_kopecks=10000,
+            published=True, admin_only=True,
+        ))
     lava_client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
     lava = LavaBilling(legacy.engine, lava_client, "merchant", uuid4())
-    settings = CheckoutSettings("https://store.example.invalid", "x" * 48, "99", "synthetic")
+    settings = CheckoutSettings(
+        "https://store.example.invalid", "x" * 48, "99", "synthetic", frozenset({456}),
+    )
     try:
-        app = checkout_app(lava, settings, Login())
+        login = Login()
+        app = checkout_app(lava, settings, login)
         customer = TestClient(app, base_url=settings.origin, follow_redirects=False)
         assert customer.get("/auth/telegram/callback").status_code == 303
         catalog = customer.get("/")
         assert "Lava.top" in catalog.text and "ЮKassa" not in catalog.text
+        assert "Admin-only smoke" not in catalog.text
+        login.user_id = 456
+        admin = TestClient(app, base_url=settings.origin, follow_redirects=False)
+        assert admin.get("/auth/telegram/callback").status_code == 303
+        assert "Admin-only smoke" in admin.get("/").text
         intent, = re.findall(r'name="intent" value="([^"]+)"', catalog.text)
         assert customer.post("/orders", data={"intent": intent}).status_code == 422
         assert not calls
@@ -626,3 +641,40 @@ def test_lava_web_checkout_requires_email_and_never_recreates_invoice(setup):
         assert calls == ["POST"]
     finally:
         lava_client.http.close()
+
+
+def test_admin_only_tariff_checks_authorization_again_before_invoice(setup):
+    legacy, _, _, plan_id = setup
+    invoice_id, order_id = uuid4(), uuid4()
+    calls = []
+
+    def remote(request):
+        calls.append(request.method)
+        assert request.method == "POST"
+        assert json.loads(request.content)["amount"] == 100
+        return httpx.Response(201, json={
+            "id": str(invoice_id), "status": "new",
+            "paymentUrl": "https://checkout.example.invalid",
+        })
+
+    with legacy.engine.begin() as db:
+        db.execute(plans.update().where(plans.c.id == plan_id).values(
+            admin_only=True, price_kopecks=10000, duration_days=1,
+        ))
+    client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
+    lava = LavaBilling(legacy.engine, client, "merchant", uuid4())
+    try:
+        args = (order_id, 123, plan_id, 1, "https://shop.example.invalid")
+        with pytest.raises(OrderConflict):
+            lava.create_order(*args)
+        assert lava.create_order(*args, admin_access=True)["amount_kopecks"] == 10000
+        with pytest.raises(OrderConflict):
+            lava.create_order(*args)
+        with pytest.raises(OrderConflict):
+            lava.start_invoice(order_id, "buyer@example.invalid")
+        assert not calls
+        order = lava.start_invoice(order_id, "buyer@example.invalid", admin_access=True)
+        assert order["status"] == "pending"
+        assert calls == ["POST"]
+    finally:
+        client.http.close()

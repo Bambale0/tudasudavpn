@@ -84,3 +84,14 @@ Leave LAVA_LIVE_ENABLED and BOT_LAVA_LIVE off until production acceptance.
 Switch only after a protected configuration backup, DB restore/migration test,
 and exact-SHA deploy are approved. Do not remove historical YooKassa data.
 The regression tests use synthetic API responses, not real provider payments.
+
+## Restricted payment smoke tariff
+
+Migration 0033 creates one 100 RUB, one-day tariff that is visible only in
+administrator plan management and to authenticated ADMIN_IDS on the
+independent Lava storefront. Do not publish it to ordinary customers.
+The admin card exposes a control-payment button only when the permitted
+Lava bot channel is enabled. Both order creation and invoice creation
+recheck server-side administrator access; forged callbacks do not grant it.
+No invoice or real payment is created by the migration. The tariff may be
+hidden or its price edited using the existing audited admin actions.

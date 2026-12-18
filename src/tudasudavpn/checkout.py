@@ -22,6 +22,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
 from tudasudavpn.bot_store import plans, users
+from tudasudavpn.config import parse_admin_ids
 from tudasudavpn.lava_billing import LavaBilling
 from tudasudavpn.payment_registry import billing_registry_from_env
 from tudasudavpn.payments import (
@@ -44,6 +45,7 @@ class CheckoutSettings:
     session_key: str = field(repr=False)
     telegram_client_id: str
     telegram_client_secret: str = field(repr=False)
+    admin_ids: frozenset[int] = frozenset()
 
     def __post_init__(self):
         parsed = urlsplit(https_url(self.origin))
@@ -157,10 +159,13 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
             )
         with billing.engine.connect() as db:
             allowed = can_purchase(db, request.session["user_id"])
+            admin_access = lava and request.session['user_id'] in settings.admin_ids
+            visibility = sa.true() if admin_access else ~plans.c.admin_only
             available = db.execute(sa.select(
                 plans.c.id, plans.c.revision, plans.c.name, plans.c.duration_days,
                 plans.c.price_kopecks,
-            ).where(plans.c.published, plans.c.price_kopecks > 0).order_by(plans.c.id)).all()
+            ).where(plans.c.published, plans.c.price_kopecks > 0, visibility)
+                .order_by(plans.c.id)).all()
             recent = db.execute(sa.select(orders.c.id, orders.c.plan_name).where(
                 orders.c.user_id == request.session["user_id"], lookup.scope(),
             ).order_by(orders.c.created_at.desc(), orders.c.id.desc()).limit(5)).all()
@@ -308,6 +313,7 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
             billing.create_order(
                 order_id, request.session["user_id"], plan_id, revision,
                 f"{settings.origin}{location}", promo_code=promo_code or None,
+                admin_access=lava and request.session["user_id"] in settings.admin_ids,
             )
         except OrderConflict:
             return page(
@@ -319,7 +325,9 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
             )
         try:
             order = (
-                billing.start_invoice(order_id, email) if lava else billing.reconcile(order_id)
+                billing.start_invoice(
+                    order_id, email, admin_access=request.session["user_id"] in settings.admin_ids,
+                ) if lava else billing.reconcile(order_id)
             )
         except PaymentError:
             return RedirectResponse(location, status_code=303)
@@ -413,6 +421,7 @@ def app_factory() -> FastAPI:
     settings = CheckoutSettings(
         os.environ["CHECKOUT_ORIGIN"], os.environ["CHECKOUT_SESSION_KEY"],
         os.environ["TELEGRAM_LOGIN_CLIENT_ID"], os.environ["TELEGRAM_LOGIN_CLIENT_SECRET"],
+        parse_admin_ids(os.environ.get("ADMIN_IDS", "")),
     )
     if new_order_provider() == "lava_top":
         registry = billing_registry_from_env()
