@@ -1,15 +1,23 @@
 """Verified Lava subscription API contract. No automatic charge or VPN grant here."""
 
 import json
+import logging
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID
 
 import httpx
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert
 
+from tudasudavpn.bot_store import plans, settings
 from tudasudavpn.lava_top import AmbiguousInvoice, CreatedInvoice, LavaTop, receipt_amount
 from tudasudavpn.payments import PaymentError, https_url
+
+log = logging.getLogger(__name__)
+MONTHLY_OFFERS_SETTING = "lava_monthly_offers"
 
 STATES = {"NEW", "IN_PROGRESS", "COMPLETED", "FAILED"}
 SUBSCRIPTION_STATES = {"ACTIVE", "CANCELLED", "FAILED"}
@@ -111,6 +119,7 @@ class LavaRecurring:
         body = {
             "email": email, "offerId": str(checked.id), "currency": "RUB",
             "periodicity": "MONTHLY", "buyerLanguage": "RU",
+            "paymentProvider": "SMART_GLOCAL", "paymentMethod": "CARD",
             "clientUtm": {"utm_content": str(order_id)},
             "successful_return_url": return_url,
             "failure_return_url": return_url,
@@ -233,3 +242,105 @@ class LavaRecurring:
                 raise ValueError("Cancellation not confirmed")
         except (httpx.HTTPError, ValueError):
             raise PaymentError("Lava subscription cancellation requires review") from None
+
+
+def _valid_monthly_plan(row) -> bool:
+    return bool(row and row["published"] and row["duration_days"] == 30
+                and row["price_kopecks"] and row["price_kopecks"] > 0)
+
+
+def bind_monthly_offers(engine, api: LavaRecurring, bindings: dict[int, UUID]) -> None:
+    """Replace the entire configured catalog atomically after authenticated verification.
+
+    This is an operator-only configuration action; no invoice or subscription is created.
+    Snapshot the plan revision to fail closed when a local tariff changes.
+    """
+    if (not bindings or len(set(bindings.values())) != len(bindings)
+            or any(type(plan_id) is not int or plan_id <= 0 for plan_id in bindings)
+            or any(not isinstance(offer_id, UUID) for offer_id in bindings.values())):
+        raise PaymentError("Invalid Lava monthly catalog")
+    plan_ids = sorted(bindings)
+    query = sa.select(plans).where(plans.c.id.in_(plan_ids)).order_by(plans.c.id)
+    with engine.connect() as db:
+        snapshots = {row["id"]: row for row in db.execute(query).mappings()}
+    if set(snapshots) != set(bindings) or any(
+        not _valid_monthly_plan(row) for row in snapshots.values()
+    ):
+        raise PaymentError("Published monthly tariff required")
+    entries = {}
+    for plan_id in plan_ids:
+        row = snapshots[plan_id]
+        checked = api.verify_monthly_offer(bindings[plan_id], row["price_kopecks"])
+        entries[str(plan_id)] = {
+            "offer_id": str(checked.id),
+            "amount_kopecks": checked.amount_kopecks,
+            "plan_revision": row["revision"],
+        }
+    value = json.dumps(entries, sort_keys=True, separators=(",", ":"))
+    if len(value) > 1000:
+        raise PaymentError("Monthly catalog exceeds configuration limit")
+    with engine.begin() as db:
+        current = {row["id"]: row for row in db.execute(query.with_for_update()).mappings()}
+        if set(current) != set(snapshots) or any(
+            not _valid_monthly_plan(row)
+            or row["revision"] != snapshots[plan_id]["revision"]
+            or row["price_kopecks"] != snapshots[plan_id]["price_kopecks"]
+            for plan_id, row in current.items()
+        ):
+            raise PaymentError("Tariff changed during Lava verification")
+        db.execute(insert(settings).values(name=MONTHLY_OFFERS_SETTING, value=value)
+                   .on_conflict_do_update(index_elements=[settings.c.name], set_={"value": value}))
+
+
+def configured_monthly_offer(engine, api: LavaRecurring, plan_id: int,
+                             revision: int) -> MonthlyOffer:
+    """Resolve and reverify the explicitly configured fixed-price offer; never guess by name."""
+    with engine.connect() as db:
+        row = db.execute(sa.select(plans).where(plans.c.id == plan_id)).mappings().one_or_none()
+        raw = db.scalar(sa.select(settings.c.value).where(
+            settings.c.name == MONTHLY_OFFERS_SETTING,
+        ))
+    try:
+        entry = json.loads(raw)[str(plan_id)]
+        if (not _valid_monthly_plan(row) or row["revision"] != revision
+                or entry["plan_revision"] != revision
+                or entry["amount_kopecks"] != row["price_kopecks"]):
+            raise ValueError("Stale offer binding")
+        offer_id = UUID(entry["offer_id"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise PaymentError("Monthly offer unavailable or stale") from None
+    return api.verify_monthly_offer(offer_id, row["price_kopecks"])
+
+
+def main() -> None:
+    """Run only as an authorized operator with the existing protected payment environment."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Verify and bind Lava monthly offers; no charges")
+    parser.add_argument("binding", nargs="+", help="PLAN_ID=OFFER_UUID (complete catalog)")
+    args = parser.parse_args()
+    client = engine = None
+    try:
+        bindings = {}
+        for item in args.binding:
+            plan_id, offer_id = item.split("=", 1)
+            key = int(plan_id)
+            if key in bindings:
+                raise ValueError("Duplicate plan")
+            bindings[key] = UUID(offer_id)
+        engine = sa.create_engine(os.environ["DATABASE_URL"], hide_parameters=True)
+        client = LavaTop(os.environ["LAVA_API_KEY"])
+        bind_monthly_offers(engine, LavaRecurring(client), bindings)
+        print(f"Verified and stored {len(bindings)} monthly offer bindings; no charges")
+    except (PaymentError, ValueError, KeyError, sa.exc.SQLAlchemyError):
+        log.error("Lava monthly catalog verification failed; no catalog update")
+        raise SystemExit(1) from None
+    finally:
+        if client is not None:
+            client.http.close()
+        if engine is not None:
+            engine.dispose()
+
+
+if __name__ == "__main__":
+    main()

@@ -18,7 +18,7 @@ from joserfc import jwt
 from joserfc.jwk import RSAKey
 
 from tudasudavpn.bot import parse_rub
-from tudasudavpn.bot_store import metadata, plans, users
+from tudasudavpn.bot_store import metadata, plans, settings, users
 from tudasudavpn.checkout import (
     TELEGRAM_ISSUER,
     CheckoutSettings,
@@ -26,6 +26,12 @@ from tudasudavpn.checkout import (
 )
 from tudasudavpn.checkout import create_app as checkout_app
 from tudasudavpn.lava_billing import LavaBilling, attempts, buyer_emails
+from tudasudavpn.lava_recurring import (
+    MONTHLY_OFFERS_SETTING,
+    LavaRecurring,
+    bind_monthly_offers,
+    configured_monthly_offer,
+)
 from tudasudavpn.lava_top import LavaTop
 from tudasudavpn.payment_api import create_app
 from tudasudavpn.payments import (
@@ -823,5 +829,59 @@ def test_lava_route_bound_to_order_and_retry_is_idempotent(setup):
         lava.create_order(old_id, *args[1:])
         lava.start_invoice(old_id, "buyer@example.invalid")
         assert routes == [("SBP", "PAY2ME"), ("CARD", "SMART_GLOCAL"), ("CARD", "SMART_GLOCAL")]
+    finally:
+        client.http.close()
+
+
+def test_lava_monthly_catalog_binding_is_exact_atomic_and_revision_bound(setup):
+    legacy, _, _, plan_id = setup
+    first, second = uuid4(), uuid4()
+    with legacy.engine.begin() as db:
+        other_id = db.execute(plans.insert().values(
+            name="Other", duration_days=30, price_stars=100, price_kopecks=100000,
+            published=True,
+        ).returning(plans.c.id)).scalar_one()
+    prices = {first: 990, second: 1000}
+    calls = []
+
+    def remote(request):
+        calls.append(request.method)
+        assert request.method == "GET"
+        return httpx.Response(200, json={"items": [{
+            "type": "SUBSCRIPTION", "offers": [{
+                "id": str(key), "prices": [{
+                    "currency": "RUB", "periodicity": "MONTHLY", "amount": amount,
+                }],
+            } for key, amount in prices.items()],
+        }]})
+
+    client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
+    api = LavaRecurring(client)
+    try:
+        with pytest.raises(PaymentError):
+            configured_monthly_offer(legacy.engine, api, plan_id, 1)
+        bindings = {plan_id: first, other_id: second}
+        bind_monthly_offers(legacy.engine, api, bindings)
+        assert configured_monthly_offer(legacy.engine, api, plan_id, 1).id == first
+        with legacy.engine.connect() as db:
+            before = db.scalar(sa.select(settings.c.value).where(
+                settings.c.name == MONTHLY_OFFERS_SETTING,
+            ))
+        prices[second] = 1001
+        with pytest.raises(PaymentError):
+            bind_monthly_offers(legacy.engine, api, bindings)
+        with legacy.engine.connect() as db:
+            assert db.scalar(sa.select(settings.c.value).where(
+                settings.c.name == MONTHLY_OFFERS_SETTING,
+            )) == before
+        with pytest.raises(PaymentError):
+            configured_monthly_offer(legacy.engine, api, other_id, 1)
+        with legacy.engine.begin() as db:
+            db.execute(plans.update().where(plans.c.id == plan_id).values(revision=2))
+        with pytest.raises(PaymentError):
+            configured_monthly_offer(legacy.engine, api, plan_id, 1)
+        with pytest.raises(PaymentError):
+            configured_monthly_offer(legacy.engine, api, plan_id, 2)
+        assert calls and set(calls) == {"GET"}
     finally:
         client.http.close()

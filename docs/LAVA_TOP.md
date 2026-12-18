@@ -51,6 +51,27 @@ fallback between routes. Older orders without a selection keep the documented
 card default; their existing invoice is never modified. The monthly
 subscription adapter is separate and does not offer SBP.
 
+## Monthly offer catalog (preparation only)
+
+Bind the complete monthly catalog using local tariff IDs and Lava offer UUIDs
+in the protected payment environment:
+
+```bash
+python -m tudasudavpn.lava_recurring PLAN_ID=OFFER_UUID [PLAN_ID=OFFER_UUID ...]
+```
+
+This verifies each published 30-day tariff against a subscription offer's
+fixed monthly RUB price with an authenticated API GET, then atomically stores
+the mapping in `bot_settings.lava_monthly_offers` with the tariff revision and
+amount. A failed verification leaves the previous catalog intact. A changed
+tariff revision or provider price invalidates the binding; reverify after a
+plan edit. Names are not used to select the offer. The command creates no
+invoice and cannot start recurring payments. It does not activate the
+subscription adapter in the bot or worker. Before enabling automatic
+renewals, implement durable consent, one active contract per customer,
+independent verification and ledger entries for renewal invoices, calendar
+period fulfillment, owner-bound cancellation and real end-to-end testing.
+
 ## Reconciliation: no webhook
 
 The customer selects a published tariff and supplies their email, which is

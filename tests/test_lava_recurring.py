@@ -27,6 +27,7 @@ def test_monthly_checkout_requires_subscription_offer_with_exact_price_and_no_dy
         assert request.url.path == "/api/v3/invoice"
         body = json.loads(request.content)
         assert body["periodicity"] == "MONTHLY" and "amount" not in body
+        assert body["paymentMethod"] == "CARD" and body["paymentProvider"] == "SMART_GLOCAL"
         assert body["offerId"] == str(offer_id)
         assert body["clientUtm"]["utm_content"] == str(order_id)
         return httpx.Response(201, json={
