@@ -42,7 +42,13 @@ orders = sa.Table(
     sa.Column("status", sa.String(16), nullable=False, server_default="creating"),
     sa.Column("provider_id", sa.Uuid(), unique=True),
     sa.Column("provider_name", sa.String(16), nullable=False, server_default="yookassa"),
+    sa.Column("lava_payment_method", sa.String(4)),
     sa.CheckConstraint("provider_name IN ('yookassa', 'lava_top')", name="ck_order_provider"),
+    sa.CheckConstraint(
+        "lava_payment_method IS NULL OR "
+        "(provider_name = 'lava_top' AND lava_payment_method IN ('CARD', 'SBP'))",
+        name="ck_order_lava_payment_method",
+    ),
     sa.Column("provider_test", sa.Boolean(), nullable=False, server_default=sa.true()),
     sa.Column("provider_shop_id", sa.String(64)),
     sa.CheckConstraint("provider_test OR provider_shop_id IS NOT NULL",
@@ -267,10 +273,14 @@ class Billing:
     def create_order(
         self, order_id: UUID, user_id: int, plan_id: int, revision: int, return_url: str,
         *, promo_code: str | None = None, admin_access: bool = False,
-        admin_only_required: bool = False,
+        admin_only_required: bool = False, lava_payment_method: str | None = None,
     ):
         """Call only with a server-authenticated customer ID."""
         return_url = https_url(return_url)
+        if lava_payment_method is not None and (
+            self.provider_name != "lava_top" or lava_payment_method not in ("CARD", "SBP")
+        ):
+            raise OrderConflict("Payment method unavailable")
         if promo_code is not None:
             try:
                 promo_code = normalize_code(promo_code)
@@ -302,7 +312,7 @@ class Billing:
                 db.execute(insert(orders).values(
                     id=order_id, user_id=user_id, plan_id=plan_id, plan_revision=revision,
                     access_epoch=customer.access_epoch,
-                    provider_name=self.provider_name,
+                    provider_name=self.provider_name, lava_payment_method=lava_payment_method,
                     provider_test=self.test_mode, provider_shop_id=self.shop_id,
                     plan_name=plan["name"], duration_days=plan["duration_days"] + bonus_days,
                     amount_kopecks=plan["price_kopecks"] - discount, return_url=return_url,
@@ -319,8 +329,9 @@ class Billing:
             if not self.matches(existing):
                 raise OrderConflict("Order belongs to another payment mode or shop")
             if (existing["user_id"], existing["plan_id"], existing["plan_revision"],
-                    existing["return_url"], existing["promo_code"]) != (
-                user_id, plan_id, revision, return_url, promo_code,
+                    existing["return_url"], existing["promo_code"],
+                    existing["lava_payment_method"]) != (
+                user_id, plan_id, revision, return_url, promo_code, lava_payment_method,
             ):
                 raise OrderConflict("Order request ID conflict")
         return existing

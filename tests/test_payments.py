@@ -585,6 +585,8 @@ def test_lava_web_checkout_requires_email_and_never_recreates_invoice(setup):
         assert request.method == "POST"
         body = json.loads(request.content)
         assert body["amount"] == 990
+        assert body["paymentMethod"] == "SBP"
+        assert body["paymentProvider"] == "PAY2ME"
         assert body["email"] == "buyer@example.invalid"
         return httpx.Response(201, json={
             "id": str(invoice_id), "status": "new",
@@ -615,6 +617,7 @@ def test_lava_web_checkout_requires_email_and_never_recreates_invoice(setup):
         assert customer.get("/auth/telegram/callback").status_code == 303
         catalog = customer.get("/")
         assert "Lava.top" in catalog.text and "ЮKassa" not in catalog.text
+        assert 'value="CARD"' in catalog.text and 'value="SBP"' in catalog.text
         assert "Admin-only smoke" not in catalog.text
         login.user_id = 456
         admin = TestClient(app, base_url=settings.origin, follow_redirects=False)
@@ -635,12 +638,18 @@ def test_lava_web_checkout_requires_email_and_never_recreates_invoice(setup):
         intent, = re.findall(r'name="intent" value="([^"]+)"', catalog.text)
         assert customer.post("/orders", data={"intent": intent}).status_code == 422
         assert not calls
-        data = {"intent": intent, "email": "buyer@example.invalid"}
+        data = {"intent": intent, "email": "buyer@example.invalid", "payment_method": "SBP"}
+        assert customer.post("/orders", data={
+            "intent": intent, "email": data["email"],
+        }).status_code == 422
+        assert customer.post("/orders", data=dict(data, payment_method="BAD")).status_code == 422
+        assert customer.post("/orders", data=dict(data, email="")).status_code == 422
         first = customer.post("/orders", data=data)
         assert first.headers["location"] == "https://checkout.example.invalid"
         assert customer.post("/orders", data=data).headers["location"] == (
             first.headers["location"]
         )
+        assert customer.post("/orders", data=dict(data, payment_method="CARD")).status_code == 409
         assert calls == ["POST"] and not gateway.keys
         assert 'value="buyer@example.invalid"' in customer.get("/").text
         assert "buyer@example.invalid" not in admin.get("/").text
@@ -776,5 +785,43 @@ def test_lava_buyer_email_is_encrypted_and_reused_without_duplicate_writes(setup
         lava.start_invoice(order_id, "other@example.invalid")
         assert lava.saved_email(123) == "buyer@example.invalid"
         assert calls == ["POST"]
+    finally:
+        client.http.close()
+
+
+def test_lava_route_bound_to_order_and_retry_is_idempotent(setup):
+    legacy, _, _, plan_id = setup
+    routes = []
+
+    def remote(request):
+        assert request.method == "POST"
+        body = json.loads(request.content)
+        routes.append((body["paymentMethod"], body["paymentProvider"]))
+        return httpx.Response(201, json={
+            "id": str(uuid4()), "status": "new",
+            "paymentUrl": "https://checkout.example.invalid",
+        })
+
+    client = LavaTop("synthetic", transport=httpx.MockTransport(remote))
+    lava = LavaBilling(legacy.engine, client, "merchant", uuid4())
+    order_id = uuid4()
+    try:
+        args = (order_id, 123, plan_id, 1, "https://checkout.example.invalid/return")
+        assert lava.create_order(*args, lava_payment_method="SBP")["lava_payment_method"] == "SBP"
+        assert lava.create_order(*args, lava_payment_method="SBP")["id"] == order_id
+        with pytest.raises(OrderConflict):
+            lava.create_order(*args, lava_payment_method="CARD")
+        with pytest.raises(OrderConflict):
+            lava.create_order(uuid4(), *args[1:], lava_payment_method="BAD")
+        first = lava.start_invoice(order_id, "buyer@example.invalid")
+        second = lava.start_invoice(order_id, "buyer@example.invalid")
+        assert first["provider_id"] == second["provider_id"]
+        card_id = uuid4()
+        lava.create_order(card_id, *args[1:], lava_payment_method="CARD")
+        lava.start_invoice(card_id, "buyer@example.invalid")
+        old_id = uuid4()
+        lava.create_order(old_id, *args[1:])
+        lava.start_invoice(old_id, "buyer@example.invalid")
+        assert routes == [("SBP", "PAY2ME"), ("CARD", "SMART_GLOCAL"), ("CARD", "SMART_GLOCAL")]
     finally:
         client.http.close()

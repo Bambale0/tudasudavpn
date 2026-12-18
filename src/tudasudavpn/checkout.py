@@ -191,13 +191,21 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
                 '</label><br><small>Email сохранится для следующих покупок.</small><br>'
                 if lava else ""
             )
+            methods = (
+                '<fieldset><legend>Способ оплаты</legend>'
+                '<label><input type="radio" name="payment_method" value="CARD" required> '
+                'Банковская карта</label><br>'
+                '<label><input type="radio" name="payment_method" value="SBP" required> '
+                'СБП</label></fieldset>' if lava else ""
+            )
             cards.append(
                 f'<article><h2>{escape(plan.name)}</h2>'
                 f'<p>{plan.duration_days} дн. · {amount // 100}.{amount % 100:02d} ₽</p>'
                 f'<form method="post" action="/orders">'
                 f'<input type="hidden" name="intent" value="{escape(intent)}">'
                 f'<label>Промокод, если есть <input name="promo_code" maxlength="32"></label><br>'
-                + email_field + f'<button type="submit">Перейти к оплате в {provider_label}'
+                + email_field + methods
+                + f'<button type="submit">Перейти к оплате в {provider_label}'
                 '</button></form></article>'
             )
         catalog_text = "".join(cards) or (
@@ -281,6 +289,7 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
         request: Request, intent: str = Form(max_length=1024),
         promo_code: str | None = Form(default=None, max_length=32),
         email: str | None = Form(default=None, max_length=254),
+        payment_method: str | None = Form(default=None, max_length=4),
     ):
         if "user_id" not in request.session:
             return page(
@@ -306,6 +315,9 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
                 status_code=403,
             )
         if lava:
+            if payment_method not in ("CARD", "SBP"):
+                return page("Выберите карту или СБП", '<p><a href="/">К тарифам</a></p>',
+                            status_code=422)
             try:
                 billing.client.validate_email(email)
             except ValueError:
@@ -326,6 +338,7 @@ def create_app(billing: Billing, settings: CheckoutSettings, login, *, lookup=No
                 f"{settings.origin}{location}", promo_code=promo_code or None,
                 admin_access=lava and request.session["user_id"] in settings.admin_ids,
                 admin_only_required=settings.admin_smoke_only,
+                lava_payment_method=payment_method if lava else None,
             )
         except OrderConflict:
             return page(

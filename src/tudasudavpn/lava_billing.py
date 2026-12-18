@@ -141,6 +141,7 @@ class LavaBilling(Billing):
             invoice = self.client.create_invoice(
                 order_id=order_id, offer_id=self.offer, email=email,
                 amount_kopecks=row["amount_kopecks"], return_url=row["return_url"],
+                payment_method=row["lava_payment_method"] or "CARD",
             )
         except (AmbiguousInvoice, ValueError):
             return self.order(order_id)

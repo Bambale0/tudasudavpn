@@ -41,6 +41,16 @@ Lava's author cabinet. Never commit the credentials. Verify the merchant
 accepts VPN sales and the integration complies with Telegram's digital
 services rules; an external independent storefront is the compliant route.
 
+## RUB payment methods
+
+For a one-time RUB purchase, the customer selects a bank card or SBP before
+checkout. The order stores the selected method immutably. The v3 invoice
+request uses SMART_GLOCAL/CARD or PAY2ME/SBP as documented. Replayed requests
+must use the same selection; no second invoice is created and there is no
+fallback between routes. Older orders without a selection keep the documented
+card default; their existing invoice is never modified. The monthly
+subscription adapter is separate and does not offer SBP.
+
 ## Reconciliation: no webhook
 
 The customer selects a published tariff and supplies their email, which is
