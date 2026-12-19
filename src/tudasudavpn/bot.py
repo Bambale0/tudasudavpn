@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta, timezone
@@ -46,6 +47,7 @@ from tudasudavpn.device_guides import DEVICE_GUIDE_ROWS, GUIDE_ROUTE_PATTERN, GU
 from tudasudavpn.finance import PERIOD_LABELS, Finance, signed_rub
 from tudasudavpn.key_message import key_message
 from tudasudavpn.lava_billing import LavaBilling
+from tudasudavpn.lava_diagnostics import event as lava_payment_event
 from tudasudavpn.manual_grants import GrantConflict, ManualGrants
 from tudasudavpn.node_admin import NodeAdmin, NodeConflict, metrics_text
 from tudasudavpn.notices import LABELS, MAX_OFFSET_HOURS, NoticeConflict, Notices, validate_notice
@@ -1225,10 +1227,12 @@ def build_router(
                 admin_access=admin_access, admin_only_required=lava_admin_only, **kwargs,
             )
         except PaymentError:
+            lava_payment_event(order_id, "bot_order_create", "rejected", warning=True)
             await message.answer(
                 "Заказ недоступен или способ оплаты уже выбран. Откройте тарифы заново.",
             )
             return
+        lava_payment_event(order_id, "bot_order_create", "resolved")
         if order["status"] != "creating":
             await show_lava_order(message, order)
             return
@@ -1293,9 +1297,11 @@ def build_router(
                 admin_only_required=lava_admin_only,
             )
         except ValueError:
+            lava_payment_event(order_id, "bot_email_submit", "invalid_input", warning=True)
             await message.answer("Укажите корректный email в ответе на исходный запрос.")
             return
         except PaymentError:
+            lava_payment_event(order_id, "bot_email_submit", "checkout_rejected", warning=True)
             await message.answer("Не удалось создать счёт. Проверьте заказ позже.")
             return
         await show_lava_order(message, order)
@@ -2958,6 +2964,8 @@ def build_router(
 
 
 async def main() -> None:
+    logging.basicConfig(level=logging.WARNING)
+    logging.getLogger("tudasudavpn.lava_diagnostics").setLevel(logging.INFO)
     load_dotenv()
     settings = Settings.from_env(os.environ)
     config_key = os.environ.get("VPN_CONFIG_KEY", "").strip()

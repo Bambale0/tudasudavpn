@@ -964,7 +964,7 @@ def test_monthly_web_checkout_explicit_consent_and_csrf_cancellation(setup):
         lava_client.http.close()
 
 
-def test_monthly_ambiguous_initial_invoice_recovers_without_second_post(setup):
+def test_monthly_ambiguous_initial_invoice_recovers_without_second_post(setup, caplog):
     legacy, _, _, plan_id = setup
     offer_id, parent_id, order_id, other_id = uuid4(), uuid4(), uuid4(), uuid4()
     now = datetime.now(timezone.utc)
@@ -1014,6 +1014,9 @@ def test_monthly_ambiguous_initial_invoice_recovers_without_second_post(setup):
         assert lava.start_invoice(order_id, "buyer@example.invalid")["status"] == "review"
         with pytest.raises(OrderConflict):
             lava.start_invoice(other_id, "buyer@example.invalid")
+        expected = f"order_id={other_id} stage=monthly_claim reason=another_contract_open"
+        assert expected in caplog.text
+        assert "buyer@example.invalid" not in caplog.text
         assert posts == ["POST"]
         assert lava.reconcile(order_id, manual=True)["status"] == "paid"
         assert lava.order(order_id)["provider_id"] == parent_id

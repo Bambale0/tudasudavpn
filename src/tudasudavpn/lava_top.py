@@ -9,6 +9,7 @@ from uuid import UUID
 
 import httpx
 
+from tudasudavpn.lava_diagnostics import event, upstream_failure
 from tudasudavpn.payments import PaymentError, https_url, rub_text
 
 
@@ -102,6 +103,7 @@ class LavaTop:
         payload = json.dumps(body, separators=(",", ":"))[:-1] + (
             ',"amount":' + rub_text(amount_kopecks) + "}"
         )
+        event(order_id, "invoice_post", "started")
         try:
             response = self.http.post(
                 "/api/v3/invoice", content=payload,
@@ -115,10 +117,13 @@ class LavaTop:
             url = raw.get("paymentUrl")
             if status in {"new", "in-progress"} and not url:
                 raise ValueError("Pending invoice without checkout")
-            return CreatedInvoice(UUID(raw["id"]), status, https_url(url) if url else None)
-        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+            invoice = CreatedInvoice(UUID(raw["id"]), status, https_url(url) if url else None)
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            upstream_failure(order_id, "invoice_post", exc)
             # No documented idempotency guarantee: a timeout is never a reason to retry POST.
             raise AmbiguousInvoice("Lava invoice creation requires reconciliation") from None
+        event(order_id, "invoice_post", status)
+        return invoice
 
     def get_invoice(self, invoice_id: UUID, *, order_id: UUID) -> InvoiceObservation:
         try:

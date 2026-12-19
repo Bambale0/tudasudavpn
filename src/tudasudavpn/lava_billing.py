@@ -9,6 +9,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.dialects.postgresql import insert
 
 from tudasudavpn.bot_store import metadata, plans, users
+from tudasudavpn.lava_diagnostics import event
 from tudasudavpn.lava_monthly import MonthlyBillingMixin, contracts
 from tudasudavpn.lava_recurring import MonthlyOffer, configured_monthly_offer
 from tudasudavpn.lava_top import LavaTop
@@ -113,18 +114,26 @@ class LavaBilling(MonthlyBillingMixin, Billing):
         admin_only_required: bool = False,
     ):
         """One irreversible POST claim per order; never replay a lost response."""
-        self.client.validate_email(email)
+        try:
+            self.client.validate_email(email)
+        except ValueError:
+            event(order_id, "invoice_preflight", "invalid_email", warning=True)
+            raise
+        event(order_id, "invoice_preflight", "started")
         initial = self.order(order_id)
         if initial is None:
+            event(order_id, "invoice_preflight", "order_not_found", warning=True)
             raise OrderConflict("Unknown Lava order")
         if initial["lava_monthly_offer_id"] is not None and initial["status"] == "creating":
             if initial["lava_parent_order_id"] is not None:
                 raise OrderConflict("Renewals are provider-created only")
             offer = configured_monthly_offer(
                 self.engine, self.recurring, initial["plan_id"], initial["plan_revision"],
+                order_id=order_id,
             )
             if (offer.id != initial["lava_monthly_offer_id"]
                     or offer.amount_kopecks != initial["amount_kopecks"]):
+                event(order_id, "invoice_preflight", "monthly_offer_changed", warning=True)
                 raise OrderConflict("Monthly offer changed")
         with self.engine.begin() as db:
             row = db.execute(sa.select(orders).where(
@@ -136,6 +145,7 @@ class LavaBilling(MonthlyBillingMixin, Billing):
                 plans.c.id == row["plan_id"],
             ))
             if (restricted and not admin_access) or (admin_only_required and not restricted):
+                event(order_id, "invoice_claim", "tariff_unavailable", warning=True)
                 raise OrderConflict("Tariff unavailable")
             if row["provider_id"] or row["status"] in {"paid", "canceled"}:
                 return row
@@ -143,6 +153,7 @@ class LavaBilling(MonthlyBillingMixin, Billing):
                 users.c.id == row["user_id"],
             ).with_for_update()).one()
             if customer.blocked or customer.access_epoch != row["access_epoch"]:
+                event(order_id, "invoice_claim", "customer_unavailable", warning=True)
                 raise OrderConflict("Customer unavailable")
             monthly = row["lava_monthly_offer_id"] is not None
             if row["lava_parent_order_id"] is not None:
@@ -151,6 +162,7 @@ class LavaBilling(MonthlyBillingMixin, Billing):
                 order_id=order_id, offer_id=row["lava_monthly_offer_id"] or self.offer,
             ).on_conflict_do_nothing().returning(attempts.c.order_id))
             if claimed is None:
+                event(order_id, "invoice_claim", "already_claimed")
                 return row
             if monthly:
                 self.claim_monthly(db, row, email, admin_access=admin_access)
@@ -159,6 +171,7 @@ class LavaBilling(MonthlyBillingMixin, Billing):
             db.execute(orders.update().where(orders.c.id == order_id).values(
                 status="review", next_check=sa.func.now() + timedelta(seconds=45),
             ))
+        event(order_id, "invoice_claim", "committed")
         try:
             if monthly:
                 invoice = self.recurring.create_initial_checkout(
@@ -172,6 +185,7 @@ class LavaBilling(MonthlyBillingMixin, Billing):
                     payment_method=row["lava_payment_method"] or "CARD",
                 )
         except (PaymentError, ValueError):
+            event(order_id, "invoice_create", "reconciliation_required", warning=True)
             return self.order(order_id)
         now = datetime.now(timezone.utc)
         with self.engine.begin() as db:
@@ -189,6 +203,7 @@ class LavaBilling(MonthlyBillingMixin, Billing):
                     provider_id=invoice.id, checkout_url=invoice.checkout_url,
                     status="pending", next_check=now + POLL_INTERVAL,
                 ))
+        event(order_id, "invoice_create", "recorded")
         return self.order(order_id)
 
     def get(self, payment_id: UUID) -> Payment:
@@ -248,11 +263,14 @@ class LavaBilling(MonthlyBillingMixin, Billing):
                 db.execute(orders.update().where(orders.c.id == order_id).values(
                     provider_id=found,
                 ))
+            event(order_id, "reconciliation", "invoice_recovered")
             row = self.order(order_id)
         if not manual and datetime.now(timezone.utc) >= deadline:
             return self._finish_window(order_id)
         payment = self.get(row["provider_id"])
         self.apply(payment)
+        if payment.status in ("succeeded", "canceled"):
+            event(order_id, "reconciliation", payment.status)
         if row["lava_monthly_offer_id"] and payment.status in ("succeeded", "canceled"):
             with self.engine.begin() as db:
                 db.execute(contracts.update().where(

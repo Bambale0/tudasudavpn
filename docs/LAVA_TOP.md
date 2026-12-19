@@ -190,3 +190,16 @@ BOT_LAVA_LIVE=0 still keeps public bot checkout off. Both order creation and inv
 recheck server-side administrator access; forged callbacks do not grant it.
 No invoice or real payment is created by the migration. The tariff may be
 hidden or its price edited using the existing audited admin actions.
+
+
+## Checkout diagnostics
+
+Search the bot and payment worker journal for `lava_payment` and the local
+order UUID from the bot (the displayed order number omits the hyphens).
+Events include the stage, a fixed reason code and, for an upstream HTTP
+failure, only its numeric status. For example, `another_contract_open` is a
+local guard before invoice creation; `http_rejected` at
+`monthly_invoice_post` is a response from Lava. `reconciliation_required`
+does not authorize a new POST or imply that payment was taken.
+Logs do not contain buyer emails, authorization headers, payment links,
+or upstream response text. No request should be replayed to obtain a log.

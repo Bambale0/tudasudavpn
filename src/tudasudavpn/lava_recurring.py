@@ -13,6 +13,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 
 from tudasudavpn.bot_store import plans, settings
+from tudasudavpn.lava_diagnostics import event, upstream_failure
 from tudasudavpn.lava_top import AmbiguousInvoice, CreatedInvoice, LavaTop, receipt_amount
 from tudasudavpn.payments import PaymentError, https_url
 
@@ -85,8 +86,10 @@ class LavaRecurring:
         response.raise_for_status()
         return json.loads(response.content, parse_float=Decimal, parse_int=Decimal)
 
-    def verify_monthly_offer(self, offer_id: UUID, amount_kopecks: int) -> MonthlyOffer:
+    def verify_monthly_offer(self, offer_id: UUID, amount_kopecks: int, *,
+                             order_id: UUID | None = None) -> MonthlyOffer:
         """Reject a one-time product, missing offer or any fixed-price mismatch."""
+        validation_reason = "invalid_catalog_response"
         try:
             raw = self._read_json("/api/v2/products", params={"feedVisibility": "ALL"})
             matches = []
@@ -95,23 +98,30 @@ class LavaRecurring:
                     if UUID(offer["id"]) == offer_id:
                         matches.append((product, offer))
             if len(matches) != 1 or matches[0][0]["type"] != "SUBSCRIPTION":
+                validation_reason = "subscription_offer_missing_or_ambiguous"
                 raise ValueError("Not a subscription offer")
             prices = [
                 p for p in matches[0][1]["prices"]
                 if p.get("currency") == "RUB" and p.get("periodicity") == "MONTHLY"
             ]
             if len(prices) != 1:
+                validation_reason = "monthly_rub_price_missing_or_ambiguous"
                 raise ValueError("Missing or ambiguous monthly RUB price")
-            return MonthlyOffer(offer_id, exact_amount(prices[0], amount_kopecks))
-        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+            validation_reason = "monthly_rub_amount_invalid_or_mismatched"
+            result = MonthlyOffer(offer_id, exact_amount(prices[0], amount_kopecks))
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            upstream_failure(order_id, "monthly_offer_verify", exc,
+                             validation_reason=validation_reason)
             raise PaymentError("Lava monthly offer not verified") from None
+        event(order_id, "monthly_offer_verify", "verified")
+        return result
 
     def create_initial_checkout(
         self, *, order_id: UUID, offer: MonthlyOffer, email: str, return_url: str,
     ) -> CreatedInvoice:
         """Fixed-price subscription invoice; call once only after the durable claim."""
         self.client.validate_email(email)
-        checked = self.verify_monthly_offer(offer.id, offer.amount_kopecks)
+        checked = self.verify_monthly_offer(offer.id, offer.amount_kopecks, order_id=order_id)
         if len(return_url) > 512:
             raise ValueError("Invalid return URL")
         return_url = https_url(return_url)
@@ -125,6 +135,7 @@ class LavaRecurring:
             "failure_return_url": return_url,
             "cancel_return_url": return_url,
         }
+        event(order_id, "monthly_invoice_post", "started")
         try:
             response = self.client.http.post("/api/v3/invoice", json=body)
             response.raise_for_status()
@@ -135,9 +146,12 @@ class LavaRecurring:
             url = raw.get("paymentUrl")
             if status in {"new", "in-progress"} and not url:
                 raise ValueError("Missing checkout URL")
-            return CreatedInvoice(UUID(raw["id"]), status, https_url(url) if url else None)
-        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+            invoice = CreatedInvoice(UUID(raw["id"]), status, https_url(url) if url else None)
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            upstream_failure(order_id, "monthly_invoice_post", exc)
             raise AmbiguousInvoice("Lava subscription creation requires reconciliation") from None
+        event(order_id, "monthly_invoice_post", status)
+        return invoice
 
     def find_initial_invoice(
         self, order_id: UUID, *, since: datetime, until: datetime,
@@ -312,10 +326,14 @@ def monthly_offer_binding(engine, plan_id: int, revision: int) -> MonthlyOffer:
 
 
 def configured_monthly_offer(engine, api: LavaRecurring, plan_id: int,
-                             revision: int) -> MonthlyOffer:
+                             revision: int, *, order_id: UUID | None = None) -> MonthlyOffer:
     """Resolve and reverify the explicitly configured fixed-price offer."""
-    offer = monthly_offer_binding(engine, plan_id, revision)
-    return api.verify_monthly_offer(offer.id, offer.amount_kopecks)
+    try:
+        offer = monthly_offer_binding(engine, plan_id, revision)
+    except PaymentError:
+        event(order_id, "monthly_offer_binding", "missing_or_stale", warning=True)
+        raise
+    return api.verify_monthly_offer(offer.id, offer.amount_kopecks, order_id=order_id)
 
 
 def main() -> None:

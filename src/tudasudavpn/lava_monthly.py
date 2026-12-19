@@ -9,6 +9,7 @@ from cryptography.fernet import InvalidToken
 from sqlalchemy.dialects.postgresql import insert
 
 from tudasudavpn.bot_store import metadata, users
+from tudasudavpn.lava_diagnostics import event
 from tudasudavpn.lava_recurring import (
     LavaRecurring,
     configured_monthly_offer,
@@ -81,7 +82,9 @@ class MonthlyBillingMixin:
                              return_url: str, *, admin_access: bool, admin_only_required: bool):
         if not self.monthly_enabled or (self.monthly_admin_only and not admin_access):
             raise OrderConflict("Monthly checkout unavailable")
-        offer = configured_monthly_offer(self.engine, self.recurring, plan_id, revision)
+        offer = configured_monthly_offer(
+            self.engine, self.recurring, plan_id, revision, order_id=order_id,
+        )
         row = self.create_order(
             order_id, user_id, plan_id, revision, return_url, admin_access=admin_access,
             admin_only_required=admin_only_required, lava_payment_method="CARD",
@@ -93,8 +96,10 @@ class MonthlyBillingMixin:
 
     def claim_monthly(self, db, row, email: str, *, admin_access: bool) -> None:
         if not self.monthly_enabled or (self.monthly_admin_only and not admin_access):
+            event(row["id"], "monthly_claim", "checkout_unavailable", warning=True)
             raise OrderConflict("Monthly checkout unavailable")
         if row["lava_parent_order_id"] is not None or not self.email_cipher:
+            event(row["id"], "monthly_claim", "invalid_checkout", warning=True)
             raise OrderConflict("Invalid monthly checkout")
         # A partial unique index reserves one open contract for a customer,
         # regardless of repeated catalog messages, devices or selected tariff.
@@ -104,6 +109,7 @@ class MonthlyBillingMixin:
             next_check=datetime.now(timezone.utc) + CONTRACT_POLL,
         ).on_conflict_do_nothing().returning(contracts.c.order_id))
         if claimed is None:
+            event(row["id"], "monthly_claim", "another_contract_open", warning=True)
             raise OrderConflict("Another monthly contract is open; manage it first")
 
     def get_monthly_payment(self, row) -> Payment:
