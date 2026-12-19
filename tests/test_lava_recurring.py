@@ -163,3 +163,33 @@ def test_ambiguous_subscription_post_is_not_replayed_and_history_filters_initial
         assert calls == ["GET", "POST", "GET"]
     finally:
         client.http.close()
+
+
+def test_monthly_invoice_failure_logs_safe_order_stage_and_http_status(caplog):
+    order_id, offer_id = uuid4(), uuid4()
+    calls = []
+
+    def remote(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            return httpx.Response(422, json={"message": "buyer+private@example.invalid"})
+        return httpx.Response(200, json={"items": [{
+            "type": "SUBSCRIPTION", "offers": [{
+                "id": str(offer_id), "prices": [
+                    {"currency": "RUB", "periodicity": "MONTHLY", "amount": 100},
+                ],
+            }],
+        }]})
+
+    client = LavaTop("private-api-key", transport=httpx.MockTransport(remote))
+    with client.http, pytest.raises(AmbiguousInvoice):
+        LavaRecurring(client).create_initial_checkout(
+            order_id=order_id, offer=MonthlyOffer(offer_id, 10000),
+            email="buyer+private@example.invalid", return_url="https://private-url.invalid",
+        )
+    assert calls == ["GET", "POST"]
+    assert f"order_id={order_id}" in caplog.text
+    assert "stage=monthly_invoice_post" in caplog.text
+    assert "reason=http_rejected http_status=422" in caplog.text
+    for private in ("buyer+private@example.invalid", "private-api-key", "private-url.invalid"):
+        assert private not in caplog.text
